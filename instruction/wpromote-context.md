@@ -180,3 +180,7 @@ Same names across all kraken BQ projects:
 | `~/code/wpromote/scripts/agent/jira-update-subtask.sh` | Update an existing QA subtask's description (and optionally summary) via `acli edit --from-json`. Refuses non-template descriptions without `--force` (exit 6). Pair with `jira-qa-render.sh` | `jira-update-subtask.sh --ticket KEY --description-file PATH [--summary TEXT] [--type NAME] [--force] [--dry-run]` |
 
 Wpromote-internal scripts follow the same conventions as the public scripts (see `script-usage.md`): `-h`/`--help`, exit codes, JSON-on-stdout for data scripts, no remote mutation, dependency self-checks. New scripts that encode Wpromote infrastructure inventory (cluster names, project IDs, internal endpoints) belong in the private repo; otherwise they go in public `~/code/scripts/agent/`.
+
+### Polaris API test token
+
+For the human-managed, test-only Polaris API token, see the [private scripts README](../../../code/wpromote/scripts/README.md#polaris-api-test-token) for Keychain loading, account caveats, safe handling, renewal, and request-approval guidance.
