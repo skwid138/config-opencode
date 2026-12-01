@@ -97,9 +97,22 @@ looks complete. Posting requires all of the following:
 
 1. Saruman reviews the exact ADF body.
 2. The user explicitly approves that exact body, target issue, Jira site/account,
-   and audience.
-3. Before execution, verify the selected site/account and project default
-   visibility. Stop if either cannot be verified.
+   and audience. State the known audience and its scope in the approval summary.
+   One informed approval covering those details is sufficient; do not ask a
+   second question solely to reconfirm a recorded default. This is approval for
+   this post, not standing authorization.
+3. Before execution, verify the active site/account and the target project's
+   default visibility. A trusted, human-confirmed project-context record may
+   establish the default only when it matches both the selected site and target
+   project. Treat it as dated recorded configuration, not a live check, and do
+   not apply it to another site or project. Do not load private project context
+   solely to discover a default when it is not already in scope or conditionally
+   available for the task. Do not require a fresh CLI lookup or user
+   reconfirmation solely because the CLI cannot expose the value. Stop if the
+   context does not match, evidence conflicts, or the audience remains unknown.
+    The publisher has no visibility selector. If the requested audience differs
+    from the known default, stop rather than post more broadly than requested.
+   The recorded default and standing preference do not authorize a post.
 4. Aragorn runs one publisher invocation with the exact target and reviewed body
    digest:
 

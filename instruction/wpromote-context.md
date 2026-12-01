@@ -89,6 +89,16 @@ Map Jira ticket components to repositories:
 
 If a Jira component doesn't match this table, check the ticket description for codebase hints or ask the user.
 
+### Jira comment audience default
+
+For `https://wpromote.atlassian.net`, project `BIXB`, the user confirmed on
+2026-12-01 that the default and preferred audience for ordinary Jira comments
+is exactly `Visible to all users`. This means everyone who can already view the
+issue; it does not make a comment public to anonymous internet users or grant
+anyone new access. This is a dated record of the user's confirmation, not a live
+check or a guarantee that the setting has not changed. Apply it only to this
+site and project; do not infer it for another Jira site or project.
+
 ### Using This Map
 
 - **Estimation**: Check which repos are affected. Multi-repo work adds coordination overhead — factor that into effort estimates.
