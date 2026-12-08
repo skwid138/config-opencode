@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "id": "replace-with-linked-owner-approved-issue",
+  "status": "proposed",
+  "lane": "reliability",
+  "project": "cardputer-lab",
+  "worktree": "/Users/hunter/code/cardputer-lab-reliability",
+  "base": {
+    "ref": "main",
+    "sha": "2ab9a75c3ef227ca8541f855d8836b66642f8840"
+  },
+  "branch": null,
+  "issue": null,
+  "objective": "Proposed 10–20 minute static inventory of recovery guards and their existing test assertions.",
+  "scope": [
+    "tools/recovery/recovery.sh",
+    "tools/recovery/tests/rgate-session.bats",
+    "tools/recovery/tests/recovery.bats"
+  ],
+  "exclusions": [
+    "Do not run recovery commands.",
+    "Do not inspect or operate physical hardware.",
+    "Do not claim hardware atomicity.",
+    "Do not implement a production fix or create a GitHub issue."
+  ],
+  "acceptanceCriteria": [
+    "Map each in-scope guard to actual assertions in the existing tests.",
+    "Report one evidenced missing assertion or no actionable gap, with coverage and limitations.",
+    "Execute only after a separately approved linked GitHub issue is recorded here."
+  ],
+  "models": {
+    "primary": "github-copilot/gpt-6.2-sol#high",
+    "provider": "github-copilot",
+    "approvedRoster": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"],
+    "reasoning": "Select the variant on the agent model, not the root model."
+  },
+  "reviews": [
+    "Use independent distinct review lenses for higher-risk changes under the Cardputer agreement."
+  ],
+  "resources": {
+    "estimatedMinutes": [10, 20],
+    "maxNativeSteps": null,
+    "maxSubagents": null,
+    "maxMinutes": null,
+    "maxTokens": null,
+    "maxCostUsd": null,
+    "unknownUsageIsUnknown": true
+  }
+}

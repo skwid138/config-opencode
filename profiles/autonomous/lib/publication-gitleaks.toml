@@ -1,0 +1,4 @@
+# Supplemental history gate. Existing owner-reviewed repository safeguards
+# remain required independently; repository overrides cannot disable this gate.
+[extend]
+useDefault = true
