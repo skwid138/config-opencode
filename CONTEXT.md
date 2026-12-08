@@ -11,7 +11,7 @@ A named persona with a model, mode, and permission set that fills one role in th
 _Avoid_: bot, assistant
 
 **Gandalf**:
-The primary orchestrator agent — the single entry point for all user intent.
+In the default interactive profile, the primary orchestrator agent and single entry point for user intent.
 
 **Legolas**:
 The read-only codebase exploration agent.
@@ -20,10 +20,25 @@ The read-only codebase exploration agent.
 The read-only external research agent.
 
 **Aragorn**:
-The sole write-capable agent in the roster.
+The sole write-capable agent in the default interactive roster.
 
 **Saruman**:
-The adversarial reviewer agent — the mandatory gate before and after non-trivial implementation.
+The adversarial reviewer agent and mandatory gate before and after non-trivial implementation in the default interactive profile.
+
+**Autonomous profile**:
+An explicitly selected engineering environment for owner-approved assignments, separate from the default interactive workflow. It is not an OS sandbox.
+
+**Autonomous execution**:
+Authority to plan, prioritize, implement, and validate work within an owner-approved assignment.
+
+**Autonomous scope selection**:
+Authority to choose or redefine objectives and priorities. This is not granted to the initial autonomous profile.
+
+**Bounded assignment**:
+Work defined by objectives, authorized scope, acceptance criteria, and resource constraints, rather than by size or duration. It may be substantial and span several hours.
+
+**Cooperative restriction**:
+A rule the agent must follow that the runtime does not fully enforce.
 
 ### Workflow Concepts
 
@@ -68,6 +83,8 @@ A guard in the personal-GitHub skills (to-issues, triage) that proceeds only whe
 _Avoid_: owner allowlist (that is the mechanism, not the guard), Wpromote denylist
 
 ## Relationships
+
+These relationships describe the default interactive profile. The autonomous profile does not inherit its mandatory Gandalf/Aragorn/Saruman hierarchy.
 
 - **Gandalf** delegates to **Legolas**, **Radagast**, **Aragorn**, and **Saruman**.
 - **Saruman** gates **Aragorn** — reviews before writes (plan review) and after writes (post-implementation audit).
