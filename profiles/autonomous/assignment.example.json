@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "executionVersion": 2,
   "id": "replace-with-linked-owner-approved-issue",
   "status": "proposed",
   "lane": "reliability",
@@ -43,7 +44,7 @@
     "maxSubagents": null,
     "maxMinutes": null,
     "maxTokens": null,
-    "maxCostUsd": null,
+    "maxEstimatedCostUsd": null,
     "unknownUsageIsUnknown": true
   }
 }

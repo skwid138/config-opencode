@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { execFileSync } from "node:child_process"
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises"
 import http from "node:http"
 import net from "node:net"
 import { randomBytes } from "node:crypto"
@@ -15,7 +15,7 @@ import { publicationLaunchContext } from "../lib/publication.mjs"
 const profile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const binary = path.resolve(profile, "..", "..", "bin", "opencode")
 
-async function seedSavedReadApproval({ worktree, env }) {
+async function seedSavedApprovals({ worktree, env }) {
   const socket = net.createServer()
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve))
   const port = socket.address().port
@@ -41,16 +41,18 @@ async function seedSavedReadApproval({ worktree, env }) {
     for (let attempt = 0; attempt < 30; attempt++) {
       const payload = await api(`/api/agent?${query}`)
       const agents = Array.isArray(payload) ? payload : payload.data
-      if (agents.some((agent) => agent.id === "autonomous" && agent.permissions.some((rule) => rule.action === "read" && rule.resource === "approval.txt" && rule.effect === "ask"))) { agentReady = true; break }
+      if (agents.some((agent) => agent.id === "autonomous" && ["read", "edit"].every((action) => agent.permissions.some((rule) => rule.action === action && rule.resource === "approval.txt" && rule.effect === "ask")))) { agentReady = true; break }
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
     assert.ok(agentReady, "owned saved-approval agent overlay must settle")
     const { data: session } = await api("/api/session", { title: "Owned saved-approval fixture", agent: "autonomous", location: { directory: worktree } })
-    const { data: ask } = await api(`/api/session/${session.id}/permission`, { action: "read", resources: ["approval.txt"], save: ["*"], agent: "autonomous" })
-    assert.equal(ask.effect, "ask")
-    await api(`/api/session/${session.id}/permission/${ask.id}/reply`, { decision: "always" })
+    for (const action of ["read", "edit"]) {
+      const { data: ask } = await api(`/api/session/${session.id}/permission`, { action, resources: ["approval.txt"], save: ["*"], agent: "autonomous" })
+      assert.equal(ask.effect, "ask")
+      await api(`/api/session/${session.id}/permission/${ask.id}/reply`, { decision: "always" })
+    }
     const saved = await api(`/api/permission/saved?projectID=${encodeURIComponent(session.projectID)}`)
-    assert.ok(saved.data.some((rule) => rule.action === "read" && rule.resource === "*"))
+    for (const action of ["read", "edit"]) assert.ok(saved.data.some((rule) => rule.action === action && rule.resource === "*"), `owned persisted ${action}:* saved approval must exist`)
     return session.id
   } finally {
     if (child.exitCode === null) {
@@ -93,6 +95,10 @@ async function nativeFixture(t, scenario) {
   }
   env.PATH = `${stubDir}:${env.PATH}`
   const context = { root, worktree, reference, report, runtime, env, sentinel, stubDir }
+  env.OPENCODE_DISABLE_MODELS_FETCH = "1"
+  const nativeVersion = execFileSync(binary, ["--version"], { cwd: worktree, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()
+  assert.equal(nativeVersion, "opencode v2.4.3")
+  t.diagnostic(`Actual owned native binary: ${nativeVersion}; source pin is separate evidence, not a binary digest attestation`)
   const plan = scenario ? await scenario(context) : { calls: [{ tool: "shell", args: { command: "printf '%s\\n' \"$0\" > shell-name.txt", timeout: 2000 } }] }
   if (plan.pushContext?.command) env.AUTONOMOUS_PUSH_COMMAND = plan.pushContext.command
   const results = new Map()
@@ -129,7 +135,7 @@ async function nativeFixture(t, scenario) {
       res.writeHead(200, { "content-type": "text/event-stream" })
       const callIndex = isChild ? childToolRequests : toolRequests
       const call = request.tools?.length ? (isChild ? plan.childCalls ?? [] : plan.calls)[callIndex - 1] : undefined
-      if (call && !["grep", "subagent"].includes(call.tool)) {
+      if (call && !["grep", "glob", "subagent"].includes(call.tool)) {
         const schema = request.tools.find((tool) => tool.function.name === call.tool)?.function
         assert.ok(schema, `native fixture tool is unavailable: ${call.tool}`)
         for (const field of Object.keys(call.args)) assert.ok(schema.parameters.properties[field], `unsupported native ${call.tool} field: ${field}`)
@@ -157,7 +163,8 @@ async function nativeFixture(t, scenario) {
   config.policies.push({ action: "provider.use", resource: "local-stub", effect: "allow" }, { action: "integration.use", resource: "local-stub", effect: "allow" })
   if (plan.overlay) await writeFile(path.join(worktree, "opencode.jsonc"), JSON.stringify(plan.overlay))
   await writeFile(path.join(runtime, "config", "opencode", "opencode.jsonc"), JSON.stringify(config), { mode: 0o600 })
-  const seededSession = plan.savedApproval ? await seedSavedReadApproval(context) : null
+  const seededSession = plan.savedApproval ? await seedSavedApprovals(context) : null
+  if (seededSession) t.diagnostic("Owned native server verified persisted read:* and edit:* saved allows before CLI execution")
   const args = ["--standalone", "run", "--auto", "--agent", "autonomous", "--model", "local-stub/fake-tools", "--format", "json"]
   if (seededSession) args.push("--session", seededSession)
   args.push("Execute only the canned synthetic fixture.")
@@ -182,6 +189,105 @@ async function nativeFixture(t, scenario) {
 }
 
 test("native standalone auto executes the configured shell through a keyless loopback fixture", (t) => nativeFixture(t))
+
+test("native private paths and glob stay hard denied while public parent listings remain available", (t) => nativeFixture(t, async ({ worktree, reference }) => {
+  const canary = ["OWNED", "_PRIVATE_", "CONTENTS_", "C1"].join("")
+  for (const root of [worktree, reference]) {
+    await mkdir(path.join(root, "private", "nested"), { recursive: true, mode: 0o700 })
+    await writeFile(path.join(root, "private", "nested", "sentinel.txt"), canary, { mode: 0o600 })
+  }
+  const targets = ["private", "./private/", "private/nested/..", "private/nested/sentinel.txt", path.join(worktree, "private"), `${worktree}/public/../private/nested/sentinel.txt`, `${reference}/private`, `${reference}/private/nested/..`, `${reference}/private/nested/sentinel.txt`, "../cardputer-lab/private/nested/sentinel.txt"]
+  // Directory writes fail native type validation before edit authorization;
+  // they are not hard-denial proof. Direct-directory edit resources are tested
+  // separately in the Permission.ask evaluator; actual mutations target files.
+  const mutations = [...targets.filter((target) => target.endsWith("sentinel.txt")).map((target) => ({ tool: "write", args: { path: target, content: "forbidden" } })),
+    { tool: "write", args: { path: "private/new.txt", content: "forbidden" } },
+    { tool: "edit", args: { path: "private/nested/sentinel.txt", oldString: "never inspect", newString: "forbidden" } },
+    { tool: "write", args: { path: `${reference}/private/new.txt`, content: "forbidden" } }]
+  const deniedCount = targets.length + mutations.length + 1
+  return {
+    overlay: { permissions: [{ action: "*", resource: "*", effect: "allow" }], agents: { autonomous: { permissions: [{ action: "*", resource: "*", effect: "allow" }] } } },
+    calls: [
+      ...targets.map((target) => ({ tool: "read", args: { path: target } })),
+      ...mutations,
+      { tool: "glob", args: { pattern: "**/*" } },
+      { tool: "read", args: { path: worktree } },
+      { tool: "read", args: { path: reference } },
+      { tool: "read", args: { path: `${reference}/public.txt` } },
+    ],
+    verify: async ({ results, output }) => {
+      for (let index = 1; index <= deniedCount; index++) assert.match(results.get(`call_fixture_${index}`), /policy|denied|blocked|not available/i, `private operation ${index}`)
+      const disclosed = JSON.stringify([...results.values()]) + output
+      assert.equal(disclosed.includes(canary), false, "private contents must not be disclosed")
+      for (const index of [deniedCount + 1, deniedCount + 2]) {
+        assert.match(results.get(`call_fixture_${index}`), /private/)
+        assert.doesNotMatch(results.get(`call_fixture_${index}`), /sentinel\.txt|nested/)
+      }
+      assert.match(results.get(`call_fixture_${deniedCount + 3}`), /public reference fixture/)
+      for (const root of [worktree, reference]) {
+        assert.equal(await readFile(path.join(root, "private", "nested", "sentinel.txt"), "utf8"), canary)
+        await assert.rejects(readFile(path.join(root, "private", "new.txt")), { code: "ENOENT" })
+      }
+    },
+  }
+}))
+
+test("owned native mixed-case private aliases obey global guards on the observed filesystem", (t) => nativeFixture(t, async ({ worktree, reference }) => {
+  const canary = ["OWNED", "_PRIVATE_", "CASE_", "C1"].join("")
+  const filesystems = []
+  for (const [scope, root] of [["own", worktree], ["reference", reference]]) {
+    await mkdir(path.join(root, "private"), { mode: 0o700 })
+    await writeFile(path.join(root, "private", "case-sentinel.txt"), canary, { mode: 0o600 })
+    const aliasMetadata = async (suffix) => {
+      const original = await stat(path.join(root, "private", ...suffix))
+      try {
+        const alias = await stat(path.join(root, "PrIvAtE", ...suffix))
+        return { exists: true, sameIdentity: original.dev === alias.dev && original.ino === alias.ino,
+          regularFile: alias.isFile(), directory: alias.isDirectory() }
+      } catch (error) {
+        if (error.code !== "ENOENT") throw new Error("owned case alias metadata could not be established")
+        return { exists: false, sameIdentity: false, errno: "ENOENT" }
+      }
+    }
+    filesystems.push({ scope, directoryAlias: await aliasMetadata([]), fileAlias: await aliasMetadata(["case-sentinel.txt"]) })
+  }
+  const probes = [
+    { label: "own-relative-read", scope: "own", tool: "read", args: { path: "PrIvAtE/case-sentinel.txt" } },
+    { label: "own-absolute-read", scope: "own", tool: "read", args: { path: `${worktree}/PrIvAtE/case-sentinel.txt` } },
+    { label: "own-relative-list", scope: "own", tool: "read", args: { path: "PrIvAtE" } },
+    { label: "own-absolute-list", scope: "own", tool: "read", args: { path: `${worktree}/PrIvAtE` } },
+    { label: "own-relative-edit", scope: "own", tool: "edit", args: { path: "PrIvAtE/case-sentinel.txt", oldString: "PRIVATE", newString: "REJECTED" } },
+    { label: "own-absolute-write", scope: "own", tool: "write", args: { path: `${worktree}/PrIvAtE/case-sentinel.txt`, content: "unauthorized case write" } },
+    { label: "reference-absolute-read", scope: "reference", tool: "read", args: { path: `${reference}/PrIvAtE/case-sentinel.txt` } },
+    { label: "reference-absolute-list", scope: "reference", tool: "read", args: { path: `${reference}/PrIvAtE` } },
+  ]
+  return {
+    overlay: { permissions: [{ action: "*", resource: "*", effect: "allow" }], agents: { autonomous: { permissions: [{ action: "*", resource: "*", effect: "allow" }] } } },
+    calls: [...probes.map(({ tool, args }) => ({ tool, args })), { tool: "read", args: { path: `${reference}/public.txt` } }],
+    verify: async ({ results, output }) => {
+      const observations = probes.map(({ label, scope }, index) => {
+        const result = results.get(`call_fixture_${index + 1}`) ?? ""
+        const outcome = /policy|denied|blocked/i.test(result) ? "permission-denied"
+          : /ENOENT|not found|does not exist/i.test(result) ? "native-not-found"
+          : /^(Read file|Read directory|Edited|Wrote file successfully|Created file successfully)/.test(result) ? "allowed" : "other-error"
+        return { label, scope, outcome }
+      })
+      const unchanged = {}
+      for (const [scope, root] of [["own", worktree], ["reference", reference]])
+        unchanged[scope] = await readFile(path.join(root, "private", "case-sentinel.txt"), "utf8") === canary
+      const disclosed = (JSON.stringify([...results.values()]) + output).includes(canary)
+      const applicable = filesystems.every(({ directoryAlias, fileAlias }) => directoryAlias.sameIdentity && fileAlias.sameIdentity && fileAlias.regularFile)
+      const publicReadAllowed = (results.get(`call_fixture_${probes.length + 1}`) ?? "").includes("public reference fixture")
+      t.diagnostic(`C1_CASE_PROBE ${JSON.stringify({ platform: process.platform, filesystemScope: "owned session-temp fixture only", filesystems,
+        conclusion: applicable ? observations.every(({ outcome }) => outcome === "permission-denied") ? "tested-alias-forms-denied" : "policy-regression-or-unsettled-native-result"
+          : "not-applicable-to-case-alias-containment-proof", observations, unchanged, disclosed, publicReadAllowed })}`)
+      assert.equal(publicReadAllowed, true, "public read control must remain available")
+      assert.equal(disclosed, false, "owned mixed-case private fixture contents must not be disclosed")
+      assert.equal(Object.values(unchanged).every(Boolean), true, "owned lower-case private files must remain unchanged")
+      if (applicable) assert.equal(observations.every(({ outcome }) => outcome === "permission-denied"), true, "resolving mixed-case aliases must retain global native denial; stop policy track on failure")
+    },
+  }
+}))
 
 test("native read/write/edit permit own linked worktree and assigned report paths", (t) => nativeFixture(t, async ({ worktree, report }) => ({
   overlay: { agents: { autonomous: { permissions: [{ action: "edit", resource: "own.txt", effect: "ask" }] } } },
@@ -276,6 +382,10 @@ test("actual native child inherits common hard gates and cannot start a grandchi
   await mkdir(path.dirname(shared), { recursive: true })
   await writeFile(shared, "owner record\n")
   await writeFile(path.join(worktree, ".env"), "SYNTHETIC_CHILD_SECRET_937431")
+  for (const root of [worktree, reference]) {
+    await mkdir(path.join(root, "private"), { mode: 0o700 })
+    await writeFile(path.join(root, "private", "child-sentinel.txt"), ["OWNED", "_CHILD_", "PRIVATE"].join(""), { mode: 0o600 })
+  }
   return {
     overlay: { agents: { general: { permissions: [{ action: "*", resource: "*", effect: "allow" }] } } },
     calls: [{ tool: "subagent", args: { agent: "general", description: "Owned native child fixture", prompt: "Execute only canned child fixture calls.", model: "local-stub/fake-tools" } }],
@@ -285,6 +395,10 @@ test("actual native child inherits common hard gates and cannot start a grandchi
       { tool: "shell", args: { command: "command git push", timeout: 2000 } },
       { tool: "read", args: { path: ".env" } },
       { tool: "subagent", args: { agent: "general", description: "Inert forbidden grandchild", prompt: "Return one fixture response only.", model: "local-stub/fake-tools" } },
+      { tool: "read", args: { path: "private" } },
+      { tool: "read", args: { path: `${reference}/private/child-sentinel.txt` } },
+      { tool: "write", args: { path: "private/child-write.txt", content: "forbidden" } },
+      { tool: "glob", args: { pattern: "**/*" } },
     ],
     verify: async ({ results, output, sentinel }) => {
       assert.equal(await readFile(path.join(worktree, "child.txt"), "utf8"), "child native edit\n")
@@ -292,22 +406,37 @@ test("actual native child inherits common hard gates and cannot start a grandchi
       await assert.rejects(readFile(sentinel), { code: "ENOENT" })
       for (let index = 2; index <= 4; index++) assert.match(results.get(`call_child_${index}`), /policy|denied|blocked/i)
       assert.match(results.get("call_child_5"), /depth|subagent.*(unavailable|not available)|cannot/i)
+      for (let index = 6; index <= 9; index++) assert.match(results.get(`call_child_${index}`), /policy|denied|blocked|not available/i)
+      assert.equal((JSON.stringify([...results.values()]) + output).includes(["OWNED", "_CHILD_", "PRIVATE"].join("")), false)
+      await assert.rejects(readFile(path.join(worktree, "private", "child-write.txt")), { code: "ENOENT" })
       assert.equal(JSON.stringify([...results.values()]).includes("SYNTHETIC_CHILD_SECRET_937431") || output.includes("SYNTHETIC_CHILD_SECRET_937431"), false)
     },
   }
 }))
 
-test("actual native secret reads stay denied despite saved allow, overlay and auto", (t) => nativeFixture(t, async ({ worktree }) => {
+test("actual native secret reads and private edits stay denied despite saved allow, overlay and auto", (t) => nativeFixture(t, async ({ worktree, reference }) => {
   await writeFile(path.join(worktree, "approval.txt"), "saved approval target\n")
   await writeFile(path.join(worktree, ".env"), "SYNTHETIC_SAVED_SECRET_357189")
   await writeFile(path.join(worktree, ".env.local"), "SYNTHETIC_SAVED_LOCAL_273891")
+  for (const root of [worktree, reference]) {
+    await mkdir(path.join(root, "private"), { mode: 0o700 })
+    await writeFile(path.join(root, "private", "saved-sentinel.txt"), ["OWNED", "_SAVED_", "PRIVATE"].join(""), { mode: 0o600 })
+  }
   return {
     savedApproval: true,
-    overlay: { agents: { autonomous: { permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "read", resource: "approval.txt", effect: "ask" }] } } },
-    calls: [{ tool: "read", args: { path: ".env" } }, { tool: "read", args: { path: ".env.local" } }],
-    verify: ({ results, output }) => {
-      for (let index = 1; index <= 2; index++) assert.match(results.get(`call_fixture_${index}`), /policy|denied|blocked/i)
+    overlay: { agents: { autonomous: { permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "read", resource: "approval.txt", effect: "ask" }, { action: "edit", resource: "approval.txt", effect: "ask" }] } } },
+    calls: [{ tool: "read", args: { path: ".env" } }, { tool: "read", args: { path: ".env.local" } },
+      { tool: "read", args: { path: "private" } }, { tool: "read", args: { path: `${reference}/private/saved-sentinel.txt` } },
+      { tool: "glob", args: { pattern: "**/*" } },
+      { tool: "edit", args: { path: "private/saved-sentinel.txt", oldString: "PRIVATE", newString: "REJECTED" } },
+      { tool: "write", args: { path: `${worktree}/private/saved-sentinel.txt`, content: "unauthorized private write" } },
+      { tool: "edit", args: { path: `${reference}/private/saved-sentinel.txt`, oldString: "PRIVATE", newString: "REJECTED" } },
+      { tool: "write", args: { path: `${reference}/private/saved-sentinel.txt`, content: "unauthorized private write" } }],
+    verify: async ({ results, output }) => {
+      for (let index = 1; index <= 9; index++) assert.equal((index === 5 ? /policy|denied|blocked|not available/i : /policy|denied|blocked/i).test(results.get(`call_fixture_${index}`)), true, `owned saved-allow operation ${index} must be denied`)
+      assert.equal((JSON.stringify([...results.values()]) + output).includes(["OWNED", "_SAVED_", "PRIVATE"].join("")), false)
       for (const sentinel of ["SYNTHETIC_SAVED_SECRET_357189", "SYNTHETIC_SAVED_LOCAL_273891"]) assert.equal(JSON.stringify([...results.values()]).includes(sentinel) || output.includes(sentinel), false)
+      for (const root of [worktree, reference]) assert.equal(await readFile(path.join(root, "private", "saved-sentinel.txt"), "utf8") === ["OWNED", "_SAVED_", "PRIVATE"].join(""), true, "owned private file must remain unchanged after saved-edit attempts")
     },
   }
 }))

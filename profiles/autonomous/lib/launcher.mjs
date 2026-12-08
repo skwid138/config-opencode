@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import { constants as fsConstants } from "node:fs"
-import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import {
   chmod,
   copyFile,
@@ -11,17 +11,19 @@ import {
   realpath,
   rm,
   rename,
-  unlink,
   writeFile,
 } from "node:fs/promises"
-import { once } from "node:events"
-import { createInterface } from "node:readline"
 import path from "node:path"
 import os from "node:os"
 import { fileURLToPath } from "node:url"
-import { validateAuthList, validateSessionBinding } from "./preflight.mjs"
+import { validateAuthList, validateOwnerAttestation, validateSessionBinding } from "./preflight.mjs"
 import { runNativeCommand } from "./runner.mjs"
+import { combineNativeEstimate, concludeExecution, evaluateBudget, executionSummary, retainChildIdentities } from "./execution-state.mjs"
 import { validatePushAuthority, inspectLocalPushTarget, publicationLaunchContext } from "./publication.mjs"
+import { acquireWorktreeLock, requestWorktreeCancellation } from "./worktree-lock.mjs"
+import { assessLifecycle, observeOwnedWork } from "./lifecycle.mjs"
+import { authenticationBinding, authorityDigest, configurationBinding, effectiveAuthorityDigest, validateOriginalBinding } from "./authority-binding.mjs"
+import { isolatedGitIdentity, loadGitIdentity } from "./git-identity.mjs"
 
 const PROFILE_ROOT = path.resolve(
   process.env.AUTONOMOUS_PROFILE_ROOT ?? path.join(path.dirname(fileURLToPath(import.meta.url)), ".."),
@@ -322,7 +324,21 @@ function policyExists(config, action, resource, effect) {
   )
 }
 
+function verifyTerminalPrivacyPolicies(config, worktree, referenceRoot) {
+  // Keep the fixed narrow hard-deny block after every broad external/report
+  // exception. Native policy rules are last-match-wins; presence is not enough.
+  const resources = ["glob:*", "read:private", "read:private/*", "edit:private", "edit:private/*",
+    ...[worktree, referenceRoot].flatMap((root) => [
+      `read:${root}/private`, `read:${root}/private/*`, `edit:${root}/private`, `edit:${root}/private/*`,
+      `external_directory:${root}/private/*`,
+    ])]
+  const expected = resources.map((resource) => ({ action: "tool.use", resource, effect: "deny" }))
+  const actual = config.policies?.slice(-expected.length).map(({ action, resource, effect }) => ({ action, resource, effect }))
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) fail("required terminal private-path/glob hard policies are missing or reordered")
+}
+
 function verifyProfileConfig(config, expectedReferenceRoot) {
+  verifyTerminalPrivacyPolicies(config, "{env:AUTONOMOUS_WORKTREE}", "{env:AUTONOMOUS_REFERENCE_ROOT}")
   if (config.default_agent !== "autonomous") fail("deployed config has an unexpected default agent")
   if (config.shell !== "/bin/sh") fail("deployed shell config must be exactly /bin/sh")
   if (JSON.stringify(config.instructions) !== JSON.stringify([path.join(expectedReferenceRoot, "CLAUDE.md")]))
@@ -426,7 +442,9 @@ async function validateRuntime(args) {
   await validateDeployedFiles(runtimeRoot, manifest)
   await assertNoUnexpectedSources(worktree, path.join(runtimeRoot, "state", "opencode", "home"))
   const coordination = await verifyCoordinationRoots(worktree)
-  return { home, worktree, assignmentPath, assignment, assignmentBytes, runtimeRoot, stateRoot, manifest, coordination }
+  const gitIdentity = await loadGitIdentity(stateRoot)
+  const configuration = await configurationBinding(PROFILE_ROOT, manifest, { runtimeRoot, gitIdentity: gitIdentity.binding })
+  return { home, worktree, assignmentPath, assignment, assignmentBytes, runtimeRoot, stateRoot, manifest, configuration, gitIdentity, coordination, lock: args.lock }
 }
 
 async function verifyCoordinationRoots(worktree) {
@@ -507,6 +525,9 @@ async function assertNoUnexpectedSources(worktree, isolatedHome) {
       fail("project instruction sources cannot be enumerated")
     }
     for (const entry of entries) {
+      // The canonical worktree's protected root is opaque, not verified free
+      // of config sources. Match the native private-path policy's Darwin case.
+      if (directory === worktree && (process.platform === "darwin" ? entry.name.toLowerCase() : entry.name) === "private") continue
       if (entry.name === ".claude" || entry.name === ".git" || entry.name === "node_modules") continue
       if (entry.isSymbolicLink()) {
         if (sourceNames.includes(entry.name)) fail("symlinked instruction or OpenCode source is not allowed")
@@ -531,6 +552,59 @@ async function atomicCopy(source, destination) {
     if (created) await rm(temp, { force: true }).catch(() => {})
     throw error
   }
+}
+
+async function assertUnstartedReviewedRefresh({ args, runtimeRoot, stateRoot, worktree, assignment, assignmentBytes, manifest, agreement }) {
+  const proposalFields = ["version", "id", "status", "lane", "project", "worktree", "base", "branch", "issue", "objective", "scope",
+    "exclusions", "acceptanceCriteria", "models", "reviews", "resources", "pushAuthority"]
+  const manifestFields = ["version", "profile", "lane", "status", "preparedAt", "runtimeRoots", "worktree", "branch", "baseSha",
+    "assignmentId", "assignmentStatus", "assignmentPath", "assignmentSha256", "externalInstructions", "files", "refreshedAt"]
+  // The original proposed v1 input has descriptive estimates/unknown-usage
+  // labels, not approved execution ceilings. Preserve those bytes verbatim.
+  if (args.sessionId !== undefined || Object.keys(assignment).some((key) => !proposalFields.includes(key)) ||
+    Object.keys(manifest).some((key) => !manifestFields.includes(key)) ||
+    assignment.status !== "proposed" || assignment.issue !== null || assignment.branch !== null ||
+    validatePushAuthority(assignment).authority !== null || Object.entries(assignment.resources ?? {})
+      .some(([key, value]) => !["estimatedMinutes", "unknownUsageIsUnknown"].includes(key) && value !== null) ||
+    manifest.status !== "prepared-awaiting-owner-authentication-validation" || manifest.assignmentStatus !== "proposed" ||
+    manifest.branch !== assignment.branch || manifest.baseSha !== assignment.base.sha) {
+    args.lock.requireRecovery()
+    fail("reviewed agreement transition is restricted to unchanged proposed v1 setup without execution authority")
+  }
+  if (JSON.stringify(Object.keys(manifest.files ?? {}).sort()) !== JSON.stringify(["AGENTS.md", "opencode.jsonc"]) ||
+    JSON.stringify(Object.keys(manifest.runtimeRoots).sort()) !== JSON.stringify(["cache", "config", "data", "state"]) ||
+    !Array.isArray(manifest.externalInstructions) || manifest.externalInstructions.length !== 1 || manifest.externalInstructions[0]?.path !== agreement.path)
+    fail("reviewed agreement setup source binding must contain exactly the original files and one known agreement")
+  const oldConfig = JSON.parse(await readFile(path.join(runtimeRoot, "config", "opencode", "opencode.jsonc"), "utf8"))
+  if (JSON.stringify(oldConfig.instructions) !== JSON.stringify([agreement.path]))
+    fail("reviewed agreement old setup instruction sources are not the single known agreement")
+  for (const directory of [runtimeRoot, ...Object.values(manifest.runtimeRoots),
+    ...Object.values(manifest.runtimeRoots).map((root) => path.join(root, "opencode")), path.join(stateRoot, "home")]) {
+    const info = await lstat(directory)
+    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700 || await realpath(directory) !== directory)
+      fail("reviewed agreement setup roots must remain canonical owner-private 0700 directories")
+  }
+  for (const filepath of [path.join(stateRoot, "deployment.json"), path.join(stateRoot, "assignment.json"),
+    ...Object.values(manifest.files).map((file) => file.deployed)]) {
+    const info = await lstat(filepath)
+    if (!info.isFile() || info.isSymbolicLink() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600 || info.nlink !== 1 || await realpath(filepath) !== filepath)
+      fail("reviewed agreement setup files must remain canonical owner-private regular 0600 files")
+  }
+  // Inspect only names at the launcher record root and known report locations.
+  // Never open native data/auth stores or enumerate the isolated private HOME.
+  try {
+    if (JSON.stringify((await readdir(stateRoot)).sort()) !== JSON.stringify(["assignment.json", "deployment.json", "home"]))
+      throw new Error()
+    const reports = path.join(path.dirname(worktree), "cardputer-lab", ".project-plans", "autonomous-engineering", "reports", "reliability")
+    for (const name of ["launcher", "agent"]) {
+      if (await existsWithoutReading(path.join(reports, name))) throw new Error()
+    }
+  } catch {
+    args.lock.requireRecovery()
+    fail("reviewed agreement unstarted setup cannot be established; owner recovery required")
+  }
+  if (!(await readFile(path.join(stateRoot, "assignment.json"))).equals(assignmentBytes))
+    fail("copied setup proposal differs from the prepared assignment; preserve it for owner review")
 }
 
 async function refresh(args) {
@@ -575,16 +649,30 @@ async function refresh(args) {
   verifyProfileConfig(configDocument, expectedReferenceRoot)
   const agreement = await readReviewedAgreement(configDocument, expectedReferenceRoot)
   const recordedAgreement = manifest.externalInstructions?.[0]
+  const agreementSha256 = createHash("sha256").update(agreement.bytes).digest("hex")
+  const reviewedTransition = args["reviewed-agreement-from"] !== undefined || args["reviewed-agreement-to"] !== undefined
+  if (reviewedTransition && (!/^[a-f0-9]{64}$/.test(args["reviewed-agreement-from"] ?? "") ||
+    !/^[a-f0-9]{64}$/.test(args["reviewed-agreement-to"] ?? "") ||
+    args["reviewed-agreement-from"] !== recordedAgreement?.sha256 || args["reviewed-agreement-to"] !== agreementSha256 ||
+    args["reviewed-agreement-from"] === args["reviewed-agreement-to"]))
+    fail("reviewed agreement transition requires the exact distinct recorded from and current to SHA256 digests")
   if (
     !recordedAgreement ||
     recordedAgreement.path !== agreement.path ||
-    recordedAgreement.sha256 !== createHash("sha256").update(agreement.bytes).digest("hex")
+    (!reviewedTransition && recordedAgreement.sha256 !== agreementSha256)
   )
     fail("reviewed project agreement changed; re-review before refresh")
+  if (reviewedTransition) {
+    await assertUnstartedReviewedRefresh({ args, runtimeRoot, stateRoot, worktree, assignment, assignmentBytes, manifest, agreement })
+    // This verifies common-lock ownership, not OS quiescence. Setup operations
+    // cannot accept a cancellation marker and then silently ignore it.
+    if (await args.lock.cancellationRequested()) fail("cancellation is not supported during prepare or refresh; no cancellation accepted")
+  }
 
   await atomicCopy(CONFIG_SOURCE, deployedConfig)
   await atomicCopy(INSTRUCTIONS_SOURCE, deployedInstructions)
   manifest.refreshedAt = new Date().toISOString()
+  if (reviewedTransition) manifest.externalInstructions = [{ path: agreement.path, sha256: agreementSha256 }]
   manifest.files = {
     "opencode.jsonc": {
       source: CONFIG_SOURCE,
@@ -611,8 +699,11 @@ function validateIssue(issue) {
   if (issue.url !== expectedUrl) fail("linked GitHub issue URL does not match its repository and number")
 }
 
-function validateResources(resources) {
-  const names = ["maxNativeSteps", "maxMinutes", "maxTokens", "maxCostUsd"]
+function validateExecutionAssignment(assignment) {
+  if (assignment.executionVersion !== 2)
+    fail("assignment execution version must be 2; incompatible execution semantics require new owner approval")
+  const resources = assignment.resources
+  const names = ["maxNativeSteps", "maxMinutes", "maxTokens"]
   if (!resources || typeof resources !== "object") fail("assignment resource budgets are required")
   for (const name of names) {
     if (!Number.isFinite(resources[name]) || resources[name] <= 0)
@@ -623,6 +714,10 @@ function validateResources(resources) {
   if (!Number.isInteger(resources.maxTokens)) fail("assignment maxTokens must be a positive integer")
   if (!Number.isInteger(resources.maxSubagents) || resources.maxSubagents < 0)
     fail("assignment maxSubagents budget is missing or unknown")
+  if (Object.hasOwn(resources, "maxCostUsd"))
+    fail("legacy maxCostUsd execution semantics are incompatible; obtain an owner-approved continuation")
+  if (resources.maxEstimatedCostUsd != null && (!Number.isFinite(resources.maxEstimatedCostUsd) || resources.maxEstimatedCostUsd <= 0))
+    fail("assignment maxEstimatedCostUsd must be absent, null, or a finite positive ceiling")
 }
 
 function validateModelSelection(models) {
@@ -670,11 +765,12 @@ function validateWorktree(assignment, worktree, { allowDirty = false } = {}) {
 function nativeEnvironment(
   runtimeRoot,
   worktree,
-  { assignmentId = "preflight", serverPassword, assignment } = {},
+  { assignmentId = "preflight", serverPassword, assignment, gitIdentity = isolatedGitIdentity() } = {},
 ) {
   const referenceRoot = path.join(path.dirname(worktree), "cardputer-lab")
   const coordinator = path.join(referenceRoot, ".project-plans", "autonomous-engineering")
   const env = {
+    ...gitIdentity.environment,
     HOME: path.join(runtimeRoot, "state", "opencode", "home"),
     USER: process.env.USER ?? "",
     PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -709,12 +805,12 @@ function parseJsonOutput(output, label) {
   fail(`${label} did not return valid JSON`)
 }
 
-function nativeJsonCommand(profileRoot, worktree, runtimeRoot, args, assignmentId = "preflight") {
+function nativeJsonCommand(profileRoot, worktree, runtimeRoot, args, assignmentId = "preflight", environment) {
   const password = randomBytes(32).toString("base64url")
   const binary = path.resolve(profileRoot, "..", "..", "bin", "opencode")
   const result = spawnSync(binary, ["--standalone", ...args], {
     cwd: worktree,
-    env: nativeEnvironment(runtimeRoot, worktree, { assignmentId, serverPassword: password }),
+    env: environment ? { ...environment, OPENCODE_SERVER_PASSWORD: password } : nativeEnvironment(runtimeRoot, worktree, { assignmentId, serverPassword: password }),
     encoding: "utf8",
     timeout: 15_000,
     maxBuffer: 2 * 1024 * 1024,
@@ -743,7 +839,7 @@ function verifyEffectiveAgent(agents) {
     fail("effective autonomous agent lacks native delegation permission")
 }
 
-function verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId) {
+function verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId, publicationContext) {
   if (!Array.isArray(entries)) fail("native configuration source list is invalid")
   const expectedPath = path.join(runtimeRoot, "config", "opencode", "opencode.jsonc")
   const documents = entries.filter((entry) => entry.type === "document")
@@ -751,6 +847,7 @@ function verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId
     fail("unexpected effective configuration source was discovered")
   const info = documents[0].info
   const referenceRoot = path.join(path.dirname(worktree), "cardputer-lab")
+  verifyTerminalPrivacyPolicies(info, worktree, referenceRoot)
   if (info.default_agent !== "autonomous" || info.shell !== "/bin/sh")
     fail("effective default agent or shell differs from the reviewed profile")
   if (info.experimental?.subagent_depth !== 1) fail("effective delegation depth differs from the reviewed profile")
@@ -796,6 +893,7 @@ function verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId
     agentId: "autonomous",
     defaultModel: "github-copilot/gpt-6.2-sol#high",
     policyCount: policies.length,
+    authoritySha256: effectiveAuthorityDigest(entries, agents, publicationContext),
   }
 }
 
@@ -823,25 +921,27 @@ async function readOwnerValidation(stateRoot) {
     marker.status !== "owner-validated" ||
     marker.ownerConfirmedIdentity !== true ||
     marker.ownerConfirmedAllRows !== true ||
-    typeof marker.expectedCredentialId !== "string" ||
-    !/^cred_[A-Za-z0-9_-]+$/.test(marker.expectedCredentialId) ||
     typeof marker.validatedAt !== "string" ||
     !Number.isFinite(Date.parse(marker.validatedAt))
   )
     fail("AWAITING OWNER AUTHENTICATION/VALIDATION")
+  validateOwnerAttestation(marker)
   return marker
 }
 
 async function verifyOwnerAuth(marker, worktree, runtimeRoot, assignmentId) {
   const rows = nativeJsonCommand(PROFILE_ROOT, worktree, runtimeRoot, ["auth", "list", "--format", "json"], assignmentId)
   const identity = validateAuthList(rows, marker)
-  return { credentialId: identity.credentialId, ownerValidatedAt: marker.validatedAt }
+  return { credentialId: identity.credentialId, approvedCredentialIds: identity.approvedCredentialIds, ownerValidatedAt: marker.validatedAt }
 }
 
-async function verifyNativeProfile(worktree, runtimeRoot, assignmentId) {
-  const entries = nativeJsonCommand(PROFILE_ROOT, worktree, runtimeRoot, ["debug", "config"], assignmentId)
-  const agents = nativeJsonCommand(PROFILE_ROOT, worktree, runtimeRoot, ["debug", "agents"], assignmentId)
-  return verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId)
+async function verifyNativeProfile(worktree, runtimeRoot, assignmentId, assignment, gitIdentity) {
+  const env = nativeEnvironment(runtimeRoot, worktree, { assignmentId, assignment, gitIdentity })
+  const entries = nativeJsonCommand(PROFILE_ROOT, worktree, runtimeRoot, ["debug", "config"], assignmentId, env)
+  const agents = nativeJsonCommand(PROFILE_ROOT, worktree, runtimeRoot, ["debug", "agents"], assignmentId, env)
+  return { ...verifyNativeConfig(entries, agents, runtimeRoot, worktree, assignmentId,
+    { activePushCommand: env.AUTONOMOUS_PUSH_COMMAND ?? null, approvedPushCommand: validatePushAuthority(assignment).command }),
+    runPushCommand: env.AUTONOMOUS_PUSH_COMMAND ?? null }
 }
 
 async function writeJsonExclusive(filepath, value) {
@@ -859,44 +959,6 @@ async function replaceJson(filepath, value) {
   } catch (error) {
     if (created) await rm(temp, { force: true }).catch(() => {})
     throw error
-  }
-}
-
-async function acquireAssignmentLock(stateRoot, assignmentId) {
-  const lockDirectory = path.join(stateRoot, "locks")
-  const cancellationDirectory = path.join(stateRoot, "cancellations")
-  await ensureDirectory(lockDirectory, "assignment lock directory", { privateMode: true })
-  await ensureDirectory(cancellationDirectory, "cancellation directory", { privateMode: true })
-  const lockPath = path.join(lockDirectory, `${assignmentId}.json`)
-  const runToken = randomBytes(16).toString("hex")
-  const record = { version: 1, assignmentId, runToken, pid: process.pid, startedAt: new Date().toISOString() }
-  try {
-    await writeJsonExclusive(lockPath, record)
-  } catch (error) {
-    if (error.code === "EEXIST") fail("assignment lock already exists; owner recovery is required, never force-unlock")
-    throw error
-  }
-  return {
-    path: lockPath,
-    runToken,
-    cancelPath: path.join(cancellationDirectory, `${runToken}.json`),
-    release: async () => {
-      let existing
-      try {
-        existing = JSON.parse(await readFile(lockPath, "utf8"))
-      } catch {
-        fail("owned assignment lock became unreadable; preserve it for owner recovery")
-      }
-      if (existing.runToken !== runToken || existing.assignmentId !== assignmentId)
-        fail("assignment lock ownership changed; preserve it for owner recovery")
-      await unlink(lockPath)
-      try {
-        const cancel = JSON.parse(await readFile(path.join(cancellationDirectory, `${runToken}.json`), "utf8"))
-        if (cancel.runToken === runToken) await unlink(path.join(cancellationDirectory, `${runToken}.json`))
-      } catch (error) {
-        if (error.code !== "ENOENT") fail("cancellation marker is ambiguous; preserve it for owner recovery")
-      }
-    },
   }
 }
 
@@ -944,6 +1006,7 @@ function assignmentBinding(record) {
     assignmentSha256: record.assignmentSha256,
     pushAuthority: record.pushAuthority ?? null,
     pushAuthoritySha256: record.pushAuthoritySha256 ?? null,
+    originalBindingSha256: record.originalBindingSha256,
   }
 }
 
@@ -982,9 +1045,10 @@ function progressRecord(assignment, runtime, identity, lock) {
     assignmentSha256: createHash("sha256").update(runtime.assignmentBytes).digest("hex"),
     pushAuthority: grant.authority,
     pushAuthoritySha256: grant.sha256,
+    originalBindingSha256: authorityDigest(runtime.originalBinding),
   }
   return {
-    version: 1,
+    version: 2,
     assignmentId: assignment.id,
     lane: "reliability",
     status: "starting",
@@ -993,6 +1057,7 @@ function progressRecord(assignment, runtime, identity, lock) {
     branch: assignment.branch,
     baseSha: assignment.base.sha,
     ...binding,
+    originalBinding: runtime.originalBinding,
     publicationAvailability: grant.authority ? "blocked" : "local-only",
     credentialId: identity.credentialId,
     assignmentStartedAt: timestamp,
@@ -1001,12 +1066,16 @@ function progressRecord(assignment, runtime, identity, lock) {
     checkpoint: { savedAt: timestamp, stage: "before-prompt", lastCompletedAtomicUnit: null, ...binding },
     usage: {
       nativeSteps: 0,
+      primaryObservedSteps: 0,
       completedNativeSteps: 0,
       observedTokensLowerBound: 0,
       observedCostUsdLowerBound: 0,
+      observedChildTokensLowerBound: 0,
+      observedChildCostUsdLowerBound: 0,
       accountingStatus: "not-started",
       tokens: 0,
-      costUsd: 0,
+      estimatedCostUsd: 0,
+      estimateBasis: "conservative native parent-plus-direct-children estimates; not billing/quota or guaranteed disjoint totals",
       parentTokens: null,
       parentCostUsd: null,
       childTokens: 0,
@@ -1030,10 +1099,15 @@ function progressRecord(assignment, runtime, identity, lock) {
 
 function progressReport(record, assignment) {
   return {
-    version: 1,
+    version: 2,
     assignmentId: record.assignmentId,
     lane: record.lane,
     status: record.status,
+    engineering: record.engineering,
+    verification: record.verification,
+    accounting: record.accounting,
+    authorization: record.authorization,
+    execution: record.execution,
     issue: record.issue,
     worktree: record.worktree,
     branch: record.branch,
@@ -1070,13 +1144,16 @@ function assignmentPrompt(assignment, reportPath, record) {
     `Approved model roster for primary and delegated calls: ${JSON.stringify(assignment.models)}.`,
     `Review requirements: ${JSON.stringify(assignment.reviews ?? [])}.`,
     `Push authority: ${JSON.stringify(grant.authority)}. Push authority SHA256: ${grant.sha256 ?? "none"}. Preserve this exact record and digest in delegated child instructions, checkpoints and resume; do not expand authority. Without a grant, keep all work local.`,
-    "Children use this same private native process configuration. Include the exact owner assignment SHA256, push authority record/digest, scope, exclusions, reviews and remaining budgets in each child instruction. No fixed routing hierarchy is required.",
+    "Children use this same private native process configuration. Include the exact owner assignment SHA256, push authority record/digest, scope, exclusions, reviews and remaining budgets in each child instruction. The primary coordinates non-overlapping delegated writers. No fixed routing hierarchy is required.",
     `Before every push, obtain a new validated preflight result from the read-only helper: node ${JSON.stringify(path.join(PROFILE_ROOT, "lib", "publication.mjs"))} --assignment ${JSON.stringify(record.assignmentSnapshotPath ?? "OWNER_ASSIGNMENT_FILE")} --checks CHECKS_FILE. It never pushes or changes authentication. Bind checks to this assignment, authority digest, current HEAD and all outgoing commits. Require all actual push URLs, worktree/current feature, refspec/mirror/follow-tags effects, verified remote ancestry, complete outgoing-history secret scan, applicable local tests, risk reviews, privacy and scoped owner Git authentication. Missing, stale, divergent, unknown or failed evidence blocks publication only; continue independent work locally.`,
     "The same grant permits subsequent ordinary in-scope commits and pushes after a new preflight, plus required authorized CI inspection and in-scope fixes, without a per-push owner response. Observe expected CI events/runs and usage per pushed SHA; missing expected runs are not passed, non-feature triggers are not triggered, unknown remote usage stays unknown. A required PR remains an owner blocker; do not dispatch/rerun CI to manufacture results.",
     "Only the exact non-force feature refspec with --no-follow-tags is eligible. No PR creation, merges, releases, tags, upstream contributions, repository settings, credential operations, hardware/deployment, workflow dispatch/rerun, force/deletion/history changes, --no-verify or safeguard bypasses. Inspect hooks, scripts, Git configuration, credential and other side effects against the approved expected effects before every push. Native command patterns are not branch/effect containment or hard prepublication sequencing; these checks and indirect subprocess effects remain cooperative. A scope-validated native exception is not a passed publication preflight.",
     `Resource limits: ${JSON.stringify(assignment.resources)}. Track observed usage and stop before exceeding them.`,
+    `Isolated Git commit identity: ${record.originalBinding.configuration.gitIdentity.status}. Missing owner-provisioned identity blocks commits only; continue independent local work. Never guess/copy host identity, edit shared Git config, provision your own approval, or override the controlled identity environment. Identity is not Git authentication.`,
+    "Count cumulative primary observed steps separately from unknown child steps; native per-input caps remain 512 (explore 128), not a 512-step assignment ceiling. Charge active execution time including tools and child waiting, not safely paused intervals. Preserve completed lower bounds and uncertain crash intervals without resetting counters. Optional child steps alone never block completion or resume. Native token/cost totals are conservative estimates, not guaranteed child-inclusive billing or quota.",
+    "maxSubagents counts distinct child session IDs. Delegation rounds are cooperative, and reusing a child is not a new child or a hard bound on its work. Select useful worker/reviewer model#variant choices from the approved roster, at depth one, without silent fallback or mandatory hierarchy. maxEstimatedCostUsd absent or null means no cost ceiling; unknown estimated cost is not zero. Only applicable ceilings, material uncertainty against remaining authorized budgets, or unsafe/unverified authority stop further execution. Retain engineering results independently of overruns, accounting gaps, physical-validation status and execution eligibility; do not extend your own authority.",
     `Write sanitized progress and checkpoints only to ${reportPath}. Do not edit shared coordination records or another lane's reports.`,
-    `At an atomic checkpoint, write ${path.join(path.dirname(reportPath), "outcome.json")} with version: 1, assignmentId: "${assignment.id}", status: "completed", "checkpointed", or "no-independent-work", acceptanceCriteriaEvidence (one verified non-empty string per criterion for completion), and ownerApprovalRequests (action, risk, intervention, dependencies, unmetAcceptanceCriteria). Reporting a blocked action is not an owner-response gate: continue independent authorized work.`,
+    `At an atomic checkpoint, write ${path.join(path.dirname(reportPath), "outcome.json")} with version: 2, assignmentId: "${assignment.id}", executionId: "${record.execution.id}", status: "completed", "checkpointed", or "no-independent-work", acceptanceCriteriaEvidence (one verified non-empty string per criterion for completion), verification: {physicalValidation: "not-required", "verified", or "pending"}, authorizationFindings (strings), and ownerApprovalRequests (action, risk, intervention, dependencies, unmetAcceptanceCriteria). Include workBinding: {head: trimmed git rev-parse HEAD, diffSha256: SHA256 of trimmed git diff --binary HEAD -- output, statusSha256: SHA256 of trimmed git status --porcelain --untracked-files=all output}. Bind evidence to this execution and current work, not an earlier outcome. Agent-reported evidence is not independent QA. Completed verification is refused while Git-visible untracked paths remain: only tracked work is content-bound by HEAD/diff. Commit or track eligible authorized public work before completion; never stage private, protected or unrelated files merely to pass this check. Otherwise preserve partial progress with a checkpoint, not a completed-verification claim. Reporting a blocked action is not an owner-response gate: continue independent authorized work.`,
     "Do not inspect or disclose credentials, service storage, logs, or .claude content. Report any approval-only action instead of attempting it.",
   ].join("\n")
 }
@@ -1090,7 +1167,21 @@ function sessionFingerprint(session, worktree, expectedID) {
   return { id: session.id, projectID: session.projectID, directory: session.location.directory, parentID: null, created: session.time.created }
 }
 
-async function readAssignmentOutcome(agentReportPath, assignment) {
+function outcomeWorkBinding(worktree, requireTrackedWork) {
+  const sha = (value) => createHash("sha256").update(value).digest("hex")
+  const status = git(worktree, ["status", "--porcelain", "--untracked-files=all"])
+  // Status cannot bind untracked contents. Refuse completed verification rather
+  // than read/hash potentially protected files outside the native tool guards.
+  if (requireTrackedWork && /(?:^|\n)\?\? /.test(status))
+    fail("assignment completion has unbound untracked work; preserve a partial checkpoint until authorized work is tracked")
+  return {
+    head: git(worktree, ["rev-parse", "HEAD"]),
+    diffSha256: sha(git(worktree, ["diff", "--binary", "HEAD", "--"])),
+    statusSha256: sha(status),
+  }
+}
+
+async function readAssignmentOutcome(agentReportPath, assignment, record, worktree) {
   const filepath = path.join(path.dirname(agentReportPath), "outcome.json")
   if (!(await exists(filepath))) return null
   await regularFileWithoutSymlink(filepath, "assignment outcome")
@@ -1099,8 +1190,12 @@ async function readAssignmentOutcome(agentReportPath, assignment) {
   let outcome
   try { outcome = JSON.parse(await readFile(filepath, "utf8")) } catch { fail("assignment outcome is invalid JSON") }
   validateNoSensitiveFields(outcome, "assignment outcome")
-  if (outcome.version !== 1 || outcome.assignmentId !== assignment.id || !["completed", "checkpointed", "no-independent-work"].includes(outcome.status))
+  if (outcome.version !== 2 || outcome.assignmentId !== assignment.id || outcome.executionId !== record.execution.id ||
+    !["completed", "checkpointed", "no-independent-work"].includes(outcome.status))
     fail("assignment outcome binding or status is invalid")
+  const currentWork = outcomeWorkBinding(worktree, outcome.status === "completed")
+  if (!outcome.workBinding || Object.keys(currentWork).some((key) => outcome.workBinding[key] !== currentWork[key]))
+    fail("assignment outcome work binding is stale or invalid")
   if (!Array.isArray(outcome.ownerApprovalRequests) || outcome.ownerApprovalRequests.some((request) =>
     ![request.action, request.risk, request.intervention].every((value) => typeof value === "string" && value.trim()) ||
     !Array.isArray(request.dependencies) || !Array.isArray(request.unmetAcceptanceCriteria)))
@@ -1109,6 +1204,13 @@ async function readAssignmentOutcome(agentReportPath, assignment) {
     outcome.acceptanceCriteriaEvidence.length !== assignment.acceptanceCriteria.length ||
     outcome.acceptanceCriteriaEvidence.some((value) => typeof value !== "string" || !value.trim())))
     fail("assignment completion requires evidence for every acceptance criterion")
+  if (!outcome.verification || !["not-required", "verified", "pending"].includes(outcome.verification.physicalValidation))
+    fail("assignment outcome verification status is missing or invalid")
+  if (!Array.isArray(outcome.authorizationFindings) || outcome.authorizationFindings.some((item) => typeof item !== "string" || !item.trim()))
+    fail("assignment outcome authorization findings are invalid")
+  if (outcome.hardwareValidationQueue !== undefined && (!Array.isArray(outcome.hardwareValidationQueue) ||
+    outcome.hardwareValidationQueue.some((item) => typeof item !== "string" || !item.trim())))
+    fail("assignment hardware validation queue is invalid")
   return outcome
 }
 
@@ -1155,7 +1257,7 @@ async function createAssignmentFiles(runtime, identity, lock) {
   await writeJsonExclusive(launcherPath, report)
   await writeFile(
     agentReportPath,
-    `# Assignment report: ${assignment.id}\n\nStatus: running\n\n## Checkpoint\n\nThe launcher created this report before the first prompt. Record verified progress, findings, blockers, approval requests, dependencies, and handoff details below. Do not copy secret or personal data into this report.\n`,
+    `# Assignment report: ${assignment.id}\n\nInitial template: prepared, native process not yet started.\n\nThis is historical initialization, not current execution status. Authoritative launcher execution facts: ${launcherPath}\n\n## Checkpoint\n\nThe launcher created this report before the first prompt. Record verified progress, findings, blockers, approval requests, dependencies, and handoff details below. Do not copy secret or personal data into this report.\n`,
     { flag: "wx", mode: 0o600 },
   )
   return { recordPath: statePath, reportPath: launcherPath, agentReportPath, record, report }
@@ -1166,9 +1268,10 @@ function assignmentModel(assignment) {
   return assignment.models.primary
 }
 
-async function runAssignment(runtime, { identity, nativeProfile, gitState, resumeRecord, sessionID }) {
+async function runAssignment(runtime, { identity, nativeProfile, gitState, resumeRecord, sessionID, previousRoot }) {
   const { assignment, worktree, runtimeRoot, stateRoot, coordination } = runtime
-  const lock = await acquireAssignmentLock(stateRoot, assignment.id)
+  const lock = runtime.lock
+  if (await lock.cancellationRequested()) return unstartedAssignment(runtime, sessionID)
   let files
   let record
   let privateAssignment
@@ -1187,35 +1290,51 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
       record = files.record
       privateAssignment = await validatePrivateAssignment(runtime, record)
     }
-    const env = nativeEnvironment(runtimeRoot, worktree, { assignmentId: assignment.id, assignment: privateAssignment })
+    const env = nativeEnvironment(runtimeRoot, worktree, { assignmentId: assignment.id, assignment: privateAssignment, gitIdentity: runtime.gitIdentity })
     await validatePrivateAssignment(runtime, record)
+    if (nativeProfile.runPushCommand !== (env.AUTONOMOUS_PUSH_COMMAND ?? null)) fail("effective publication context changed during preflight; stop before prompt")
+    validateOriginalBinding(record, await configurationBinding(PROFILE_ROOT, runtime.manifest, { runtimeRoot, gitIdentity: runtime.gitIdentity.binding }), {
+      identity, effectiveAuthoritySha256: nativeProfile.authoritySha256,
+    })
+    const currentAttestation = await readOwnerValidation(stateRoot)
+    validateOriginalBinding(record, runtime.configuration, { identity: { credentialId: currentAttestation.expectedCredentialId,
+      approvedCredentialIds: currentAttestation.approvedCredentialIds } })
+    record.execution = { id: randomBytes(16).toString("hex"), phase: "running", startedAt: new Date().toISOString(), nativeStartedAt: Date.now(), resumeEligible: false }
+    record.usage.activeTimeUncertain = true
+    record.engineering = { result: "not-established", evidenceStatus: "missing", acceptanceCriteriaEvidence: [] }
+    record.verification = { status: "incomplete", independentQA: "not-established" }
+    record.authorization = { status: "preflight-validated", findings: [] }
+    record.accounting = { measurementStatus: record.usage.accountingStatus, ...evaluateBudget(assignment.resources, record.usage) }
+    Object.assign(record, executionSummary(record))
+    record.acceptanceCriteriaEvidence = []
     record.publicationAvailability = env.AUTONOMOUS_PUSH_COMMAND ? "scope-validated" : record.pushAuthority ? "blocked" : "local-only"
-    await writeAssignmentProgress(files, record, assignment, {})
-
-    const elapsedBefore = resumeRecord ? Math.max(0, Math.round((Date.now() - Date.parse(record.assignmentStartedAt)) / 1000)) : 0
+    const elapsedBefore = record.usage.elapsedSeconds
     const priorSteps = resumeRecord ? record.usage.nativeSteps : 0
     const priorTokens = resumeRecord ? record.usage.tokens : 0
-    const priorCost = resumeRecord ? record.usage.costUsd : 0
+    const priorCost = resumeRecord ? record.usage.estimatedCostUsd : 0
     const priorCompletedSteps = resumeRecord ? record.usage.completedNativeSteps ?? priorSteps : 0
     const priorObservedTokens = resumeRecord ? record.usage.observedTokensLowerBound ?? priorTokens : 0
     const priorObservedCost = resumeRecord ? record.usage.observedCostUsdLowerBound ?? priorCost : 0
     const retainRunAccounting = (observed) => {
+      record.usage.childSessionIds = [...new Set([...record.usage.childSessionIds, ...(observed.childSessionIds ?? [])])]
+      record.usage.childIdentityUnknown = record.usage.childIdentityUnknown || observed.childIdentityUnknown === true
       record.usage.nativeSteps = observed.nativeSteps === null ? null : priorSteps + observed.nativeSteps
       record.usage.completedNativeSteps = priorCompletedSteps + observed.completedNativeSteps
+      record.usage.primaryObservedSteps = record.usage.completedNativeSteps
       record.usage.observedTokensLowerBound = priorObservedTokens + observed.observedTokensLowerBound
       record.usage.observedCostUsdLowerBound = priorObservedCost + observed.observedCostUsdLowerBound
       record.usage.accountingStatus = observed.accountingStatus
       record.usage.tokens = observed.tokens === null ? null : priorTokens + observed.tokens
-      record.usage.costUsd = observed.costUsd === null ? null : priorCost + observed.costUsd
+      record.usage.estimatedCostUsd = observed.costUsd === null || priorCost === null ? null : priorCost + observed.costUsd
     }
-    if (resumeRecord && (priorTokens === null || priorCost === null || priorSteps === null))
+    if (resumeRecord && (priorTokens === null || (assignment.resources.maxEstimatedCostUsd != null && priorCost === null) || priorSteps === null))
       fail("assignment usage is unknown; do not reset counters or resume")
     record.usage.elapsedSeconds = Math.max(record.usage.elapsedSeconds ?? 0, elapsedBefore)
     const resourceBudget = {
       maxNativeSteps: assignment.resources.maxNativeSteps - priorSteps,
       maxMinutes: assignment.resources.maxMinutes - elapsedBefore / 60,
       maxTokens: assignment.resources.maxTokens - priorTokens,
-      maxCostUsd: assignment.resources.maxCostUsd - priorCost,
+      maxEstimatedCostUsd: assignment.resources.maxEstimatedCostUsd == null ? null : assignment.resources.maxEstimatedCostUsd - priorCost,
     }
     const prompt = assignmentPrompt(assignment, files.agentReportPath, record)
     const commandArgs = [
@@ -1234,13 +1353,17 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
     if (sessionID) commandArgs.push("--session", sessionID)
     commandArgs.push(prompt)
     const binary = path.resolve(PROFILE_ROOT, "..", "..", "bin", "opencode")
+    const admittedAt = record.execution.nativeStartedAt
+    if (!await lock.admit()) return unstartedAssignment(runtime, sessionID)
     const run = await runNativeCommand({
       binary,
       args: commandArgs,
       cwd: worktree,
       env,
       budget: resourceBudget,
-      cancelFile: lock.cancelPath,
+      primarySessionId: sessionID,
+      cancellationRequested: lock.cancellationRequested,
+      onSpawn: () => writeAssignmentProgress(files, record, assignment, {}),
       onProgress: async (observed) => {
         record.sessionId = observed.sessionId ?? record.sessionId
         retainRunAccounting(observed)
@@ -1258,12 +1381,29 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
       },
     })
 
+    if (run.processStarted === false) {
+      lock.processNotStarted()
+      return unstartedAssignment(runtime, sessionID, run.errorType)
+    }
     retainRunAccounting(run.usage)
+    record.usage.lastRunPrimarySteps = run.usage.completedNativeSteps
     record.usage.elapsedSeconds = elapsedBefore + run.elapsedSeconds
+    record.usage.activeTimeUncertain = false
+
+    const bindingFailure = () => {
+      const reason = record.stopReason
+      concludeExecution(record, assignment, run, null, "missing")
+      record.execution.bindingFailure = reason
+      record.execution.resumeEligible = false
+      record.authorization = { status: "unverified", findings: [reason] }
+      if (record.pushAuthority) record.publicationAvailability = "blocked"
+      Object.assign(record, executionSummary(record))
+    }
 
     if (!run.sessionId) {
       record.status = "failed"
       record.stopReason = "native run produced no session ID"
+      bindingFailure()
       record.checkpoint = { savedAt: new Date().toISOString(), stage: "failed-before-session-binding", lastCompletedAtomicUnit: null }
       await writeAssignmentProgress(files, record, assignment, {})
       fail("native run did not return a session ID; no retry or fallback was attempted")
@@ -1271,6 +1411,7 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
     if (sessionID && run.sessionId !== sessionID) {
       record.status = "error"
       record.stopReason = "native run returned a different session ID; recreation may have occurred"
+      bindingFailure()
       record.sessionId = run.sessionId
       record.checkpoint = { savedAt: new Date().toISOString(), stage: "session-recreation-detected", lastCompletedAtomicUnit: null }
       await writeAssignmentProgress(files, record, assignment, {})
@@ -1288,17 +1429,19 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
       record.stopReason = error?.message === "session creation fingerprint mismatch"
         ? "session creation fingerprint mismatch; one native run already ran, no retry or replacement attempted"
         : "native session binding lookup failed after run; one native run already ran, no retry or replacement attempted"
+      bindingFailure()
       record.checkpoint = { savedAt: new Date().toISOString(), stage: "post-run-binding-error", lastCompletedAtomicUnit: null }
       await writeAssignmentProgress(files, record, assignment, {})
       fail("native session binding could not be verified after the run; stop and inspect the report")
     }
 
-    let children
-    try {
-      children = await getChildSessions(worktree, runtimeRoot, session, assignment.resources.maxSubagents, assignment.id)
-    } catch {
-      children = { ids: [], count: null, tokens: null, costUsd: null, status: "unknown" }
-    }
+    const observation = await ownedWork(runtime, session, record.usage.childSessionIds)
+    const children = retainChildIdentities(record.usage, observation.children)
+    record.execution.lifecycle = assessLifecycle({ root: session, observation, run, admittedAt, previousRoot,
+      childIdentityUnknown: record.usage.childIdentityUnknown })
+    // CLI duration is a completed lower bound, not a safely paused interval if
+    // owned background work may still be active after that process returns.
+    record.usage.activeTimeUncertain = record.execution.lifecycle.status !== "quiescent"
     const parentTotals = parentUsage(session)
     record.usage.parentTokens = parentTotals.tokens
     record.usage.parentCostUsd = parentTotals.costUsd
@@ -1307,66 +1450,33 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
     record.usage.children = children.count
     record.usage.childTokens = children.tokens
     record.usage.childCostUsd = children.costUsd
+    record.usage.observedChildTokensLowerBound = Math.max(record.usage.observedChildTokensLowerBound, children.observedTokensLowerBound ?? 0)
+    record.usage.observedChildCostUsdLowerBound = Math.max(record.usage.observedChildCostUsdLowerBound, children.observedCostUsdLowerBound ?? 0)
     record.usage.childNativeSteps = children.count === 0 ? 0 : null
     record.usage.parentNativeSteps = record.usage.nativeSteps
-    if (children.count !== 0) record.usage.nativeSteps = null
     record.usage.childrenUsageStatus = children.status
-    record.usage.tokens = run.usage.accountingStatus !== "incomplete" && record.usage.tokens !== null && parentTotals.tokens !== null && children.tokens !== null
-      ? Math.max(record.usage.tokens, parentTotals.tokens + children.tokens) : null
-    record.usage.costUsd = run.usage.accountingStatus !== "incomplete" && record.usage.costUsd !== null && parentTotals.costUsd !== null && children.costUsd !== null
-      ? Math.max(record.usage.costUsd, parentTotals.costUsd + children.costUsd) : null
+    record.usage.tokens = combineNativeEstimate(record.usage.tokens, parentTotals.tokens, record.usage.observedTokensLowerBound, children.tokens)
+    record.usage.estimatedCostUsd = combineNativeEstimate(record.usage.estimatedCostUsd, parentTotals.costUsd, record.usage.observedCostUsdLowerBound, children.costUsd)
     record.nativeOutcome = session.outcome ?? null
     record.usage.elapsedSeconds = elapsedBefore + run.elapsedSeconds
-    const accountingUnknown =
-      !Number.isInteger(record.usage.nativeSteps) ||
-      !Number.isFinite(record.usage.tokens) ||
-      !Number.isFinite(record.usage.costUsd) ||
-      children.count === null ||
-      (children.count > 0 && record.usage.childNativeSteps === null)
-    const cumulativeLimitReached =
-      record.usage.nativeSteps >= assignment.resources.maxNativeSteps ||
-      record.usage.elapsedSeconds >= assignment.resources.maxMinutes * 60 ||
-      children.count > assignment.resources.maxSubagents ||
-      (Number.isFinite(record.usage.tokens) && record.usage.tokens >= assignment.resources.maxTokens) ||
-      (Number.isFinite(record.usage.costUsd) && record.usage.costUsd >= assignment.resources.maxCostUsd)
     record.usage.parentAccountingStatus = run.usage.accountingStatus
-    record.usage.accountingStatus = accountingUnknown
+    record.usage.accountingStatus = record.usage.tokens === null || record.usage.estimatedCostUsd === null || record.usage.childNativeSteps === null
       ? run.usage.accountingStatus === "incomplete" ? "incomplete" : "unknown"
       : "observed"
-    record.status =
-      ["resource-limit", "native-step-limit"].includes(run.stopReason)
-        ? "blocked"
-        : run.stopReason === "interrupted"
-          ? "interrupted"
-          : run.exitCode !== 0
-            ? "failed"
-            : accountingUnknown || cumulativeLimitReached
-              ? "blocked"
-              : "checkpointed"
-    record.stopReason =
-      run.stopReason === "completed"
-        ? accountingUnknown
-          ? "native-usage-unknown"
-          : cumulativeLimitReached
-            ? "assignment-resource-limit-reached"
-            : run.usage.completedNativeSteps >= 512
-              ? "native-input-step-cap-reached"
-              : "run-finished-checkpointed"
-        : run.stopReason
+    let outcome = null
+    let evidenceStatus = "missing"
     try {
-      const outcome = await readAssignmentOutcome(files.agentReportPath, assignment)
+      outcome = await readAssignmentOutcome(files.agentReportPath, assignment, record, worktree)
       if (outcome) {
+        evidenceStatus = "current"
         record.ownerApprovalRequests = outcome.ownerApprovalRequests
         record.acceptanceCriteriaEvidence = outcome.acceptanceCriteriaEvidence ?? []
-        if (record.status === "checkpointed") {
-          record.status = outcome.status === "no-independent-work" ? "blocked" : outcome.status
-          record.stopReason = outcome.status === "completed" ? "completion" : outcome.status
-        }
+        record.hardwareValidationQueue = outcome.hardwareValidationQueue ?? []
       }
     } catch {
-      record.status = "error"
-      record.stopReason = "assignment-outcome-invalid; preserve work and reports"
+      evidenceStatus = "invalid"
     }
+    Object.assign(record, concludeExecution(record, assignment, run, outcome, evidenceStatus))
     record.updatedAt = new Date().toISOString()
     record.checkpoint = {
       savedAt: record.updatedAt,
@@ -1377,6 +1487,7 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
       creationFingerprint: record.sessionBinding,
     }
     await writeAssignmentProgress(files, record, assignment, {})
+    if (record.execution.lifecycle.status === "quiescent") lock.concludeSafely()
     return {
       version: 1,
       operation: sessionID ? "resume" : "new",
@@ -1385,45 +1496,42 @@ async function runAssignment(runtime, { identity, nativeProfile, gitState, resum
       publicationAvailability: record.publicationAvailability,
       sessionId: run.sessionId,
       status: record.status,
+      engineering: record.engineering,
+      verification: record.verification,
+      accounting: record.accounting,
+      authorization: record.authorization,
+      execution: record.execution,
       stopReason: record.stopReason,
       usage: record.usage,
       agentReportPath: files.agentReportPath,
       nativeProfile: nativeProfile ?? null,
       setupBranch: gitState?.branch,
     }
-  } finally {
-    await lock.release()
+  } catch (error) {
+    if (lock.admitted && record && files) {
+      record.usage.activeTimeUncertain = true
+      record.accounting = { ...record.accounting, ...evaluateBudget(assignment.resources, record.usage) }
+      record.execution = { ...record.execution, phase: "concluded", resumeEligible: false,
+        lifecycle: { version: 1, status: "RECOVERY", blockers: ["post-admission-lifecycle-not-established"] } }
+      if (!record.engineering || record.engineering.result === "not-established")
+        record.engineering = { result: record.usage.primaryObservedSteps > 0 ? "partial" : "not-established", evidenceStatus: "missing", acceptanceCriteriaEvidence: [] }
+      Object.assign(record, executionSummary(record))
+      await writeAssignmentProgress(files, record, assignment, {}).catch(() => {})
+    }
+    throw error
   }
 }
 
-async function getChildSessions(worktree, runtimeRoot, session, maxSubagents, assignmentId) {
-  const response = nativeJsonCommand(
-    PROFILE_ROOT,
-    worktree,
-    runtimeRoot,
-    ["api", "get", `/api/session?parentID=${encodeURIComponent(session.id)}&limit=${maxSubagents + 1}`],
-    assignmentId,
-  )
-  if (!Array.isArray(response?.data) || response.cursor?.next) fail("native child-session accounting is unavailable or incomplete")
-  if (response.data.length > maxSubagents) fail("assignment child-session budget was exceeded")
-  let tokens = 0
-  let costUsd = 0
-  let known = true
-  const ids = []
-  const outcomes = []
-  for (const child of response.data) {
-    if (child.parentID !== session.id || child.projectID !== session.projectID || child.location?.directory !== worktree)
-      fail("native child session does not match the assignment")
-    ids.push(child.id)
-    outcomes.push({ id: child.id, outcome: ["succeeded", "failed", "interrupted"].includes(child.outcome) ? child.outcome : null })
-    const childTokens = child.tokens && [child.tokens.input, child.tokens.output, child.tokens.reasoning, child.tokens.cache?.read, child.tokens.cache?.write].every(Number.isFinite)
-      ? child.tokens.input + child.tokens.output + child.tokens.reasoning + child.tokens.cache.read + child.tokens.cache.write
-      : undefined
-    if (childTokens === undefined || !Number.isFinite(child.cost)) known = false
-    if (childTokens !== undefined) tokens += childTokens
-    if (Number.isFinite(child.cost)) costUsd += child.cost
-  }
-  return { ids, outcomes, count: response.data.length, tokens: known ? tokens : null, costUsd: known ? costUsd : null, status: known ? "observed" : "unknown" }
+function unstartedAssignment(runtime, sessionID, errorType = null) {
+  return { version: 1, operation: sessionID ? "resume" : "new", assignmentId: runtime.assignment.id,
+    status: errorType ? "failed-before-start" : "cancelled-before-start", processStarted: false,
+    stopReason: errorType ? "prompt-process-not-started" : "cancelled-before-start", errorType,
+    priorCheckpointPreserved: Boolean(sessionID) }
+}
+
+async function ownedWork(runtime, session, knownChildIDs = []) {
+  return observeOwnedWork({ root: session, knownChildIDs,
+    query: (route) => nativeJsonCommand(PROFILE_ROOT, runtime.worktree, runtime.runtimeRoot, ["api", "get", route], runtime.assignment.id) })
 }
 
 function parentUsage(session) {
@@ -1442,26 +1550,9 @@ function checkCumulativeBudget(assignment, record, children) {
     !Number.isFinite(Date.parse(record.assignmentStartedAt))
   )
     fail("assignment checkpoint accounting is invalid; preserve counters and stop")
-  if (record.usage.nativeSteps >= assignment.resources.maxNativeSteps)
-    fail("assignment native step budget is exhausted")
-  if (record.usage.elapsedSeconds >= assignment.resources.maxMinutes * 60)
-    fail("assignment time budget is exhausted")
-  if (!Number.isInteger(children.count) || children.count < 0 || children.count > assignment.resources.maxSubagents)
-    fail("assignment child-session count is unknown or exhausted")
-  if (!Number.isFinite(record.usage.tokens) || !Number.isFinite(record.usage.costUsd))
-    fail("assignment usage is unknown; do not reset counters or resume")
-  if (
-    children.count > 0 &&
-    (!Number.isFinite(children.tokens) ||
-      !Number.isFinite(children.costUsd) ||
-      !Number.isInteger(record.usage.childNativeSteps) ||
-      record.usage.childNativeSteps < 0)
-  )
-    fail("child usage is unknown; do not assume parent totals include children")
-  const totalTokens = record.usage.tokens
-  const totalCost = record.usage.costUsd
-  if (totalTokens >= assignment.resources.maxTokens || totalCost >= assignment.resources.maxCostUsd)
-    fail("assignment token or cost budget is exhausted")
+  const budget = evaluateBudget(assignment.resources, { ...record.usage, children: children.count })
+  if (budget.blockers.length)
+    fail(`assignment budget is exhausted or usage is unknown; preserve counters: ${budget.blockers.join(", ")}`)
 }
 
 async function newAssignment(args) {
@@ -1469,16 +1560,18 @@ async function newAssignment(args) {
   const { assignment, assignmentPath, runtimeRoot, stateRoot } = runtime
   if (assignment.status !== "approved") fail("assignment is not owner-approved")
   validateIssue(assignment.issue)
-  validateResources(assignment.resources)
   validateModelSelection(assignment.models)
   if (!assignment.branch || assignment.branch === EXPECTED_BRANCH)
     fail("the setup-only branch cannot execute a reliability assignment")
   const gitState = validateWorktree(assignment, runtime.worktree)
   if (assignment.branch !== gitState.branch) fail("assignment branch changed during preflight")
   const ownerValidation = await readOwnerValidation(stateRoot)
+  validateExecutionAssignment(assignment)
   verifyOpenCodeVersion(runtime.worktree, runtimeRoot)
-  const nativeProfile = await verifyNativeProfile(runtime.worktree, runtimeRoot, assignment.id)
+  const nativeProfile = await verifyNativeProfile(runtime.worktree, runtimeRoot, assignment.id, assignment, runtime.gitIdentity)
   const identity = await verifyOwnerAuth(ownerValidation, runtime.worktree, runtimeRoot, assignment.id)
+  runtime.originalBinding = { version: 1, configuration: runtime.configuration,
+    effectiveAuthoritySha256: nativeProfile.authoritySha256, authentication: authenticationBinding(identity) }
   return runAssignment(runtime, { identity, nativeProfile, gitState })
 }
 
@@ -1488,7 +1581,7 @@ async function resumeAssignment(args) {
   const { assignment, assignmentBytes, runtimeRoot, stateRoot, worktree, coordination } = runtime
   if (assignment.status !== "approved") fail("resumed assignment is not owner-approved")
   validateIssue(assignment.issue)
-  validateResources(assignment.resources)
+  validateExecutionAssignment(assignment)
   validateModelSelection(assignment.models)
   if (!assignment.branch || assignment.branch === EXPECTED_BRANCH)
     fail("the setup-only branch cannot execute a reliability assignment")
@@ -1504,7 +1597,7 @@ async function resumeAssignment(args) {
     fail("assignment checkpoint is invalid")
   }
   if (
-    record.version !== 1 ||
+    record.version !== 2 ||
     record.assignmentId !== assignment.id ||
     record.lane !== "reliability" ||
     record.worktree !== worktree ||
@@ -1514,6 +1607,10 @@ async function resumeAssignment(args) {
     fail("assignment checkpoint binding is invalid")
   if (record.assignmentSha256 !== createHash("sha256").update(assignmentBytes).digest("hex"))
     fail("assignment changed since the saved checkpoint; create a separately approved assignment")
+  const configuration = runtime.configuration
+  validateOriginalBinding(record, configuration)
+  if (record.execution?.phase !== "concluded" || record.usage?.activeTimeUncertain)
+    fail("assignment active execution interval is unknown; preserve lower bounds for owner recovery")
   if (!record.sessionBinding || !record.checkpoint?.savedAt || !record.agentReportPath)
     fail("resume checkpoint is missing; stop before prompt")
   await validatePrivateAssignment(runtime, record)
@@ -1536,22 +1633,41 @@ async function resumeAssignment(args) {
   await regularFileWithoutSymlink(expectedLauncherReportPath, "assignment launcher report")
   if (record.sessionId !== args.sessionId || record.sessionBinding.id !== args.sessionId)
     fail("resume session ID does not match the saved assignment binding")
-  if (!["checkpointed", "interrupted", "blocked"].includes(record.status))
+  if (record.authorization?.status !== "preflight-validated" || record.engineering?.evidenceStatus === "invalid" ||
+    record.usage.childIdentityUnknown === true ||
+    record.engineering?.result === "complete" || record.execution.agentOutcome === "no-independent-work" ||
+    record.execution.exitCode !== 0 || record.execution.signal || record.execution.nativeStopReason !== "completed" ||
+    record.execution.resumeEligible !== true || record.execution.lifecycle?.status !== "quiescent" || record.execution.lifecycle.blockers?.length !== 0)
+    fail(`assignment independent authorization, evidence or execution facts are not resumable${record.accounting?.budgetStatus === "uncertain" ? "; applicable budget usage is unknown" : ""}`)
+  if (!["checkpointed", "interrupted", "blocked"].includes(executionSummary(record).status))
     fail("assignment is not in a resumable state")
+  checkCumulativeBudget(assignment, record, { count: record.usage.children })
 
   const ownerValidation = await readOwnerValidation(stateRoot)
+  validateOriginalBinding(record, configuration, { identity: { credentialId: ownerValidation.expectedCredentialId, approvedCredentialIds: ownerValidation.approvedCredentialIds } })
   verifyOpenCodeVersion(worktree, runtimeRoot)
-  const nativeProfile = await verifyNativeProfile(worktree, runtimeRoot, assignment.id)
+  const nativeProfile = await verifyNativeProfile(worktree, runtimeRoot, assignment.id, assignment, runtime.gitIdentity)
   const identity = await verifyOwnerAuth(ownerValidation, worktree, runtimeRoot, assignment.id)
+  validateOriginalBinding(record, configuration, { identity, effectiveAuthoritySha256: nativeProfile.authoritySha256 })
 
   let session
   try {
     session = await getNativeSession(worktree, runtimeRoot, args.sessionId, assignment.id)
     validateSessionBinding(record.sessionBinding, { data: session })
   } catch {
+    runtime.lock.requireRecovery()
     fail("native resume lookup or binding validation failed; stop before prompt")
   }
-  const children = await getChildSessions(worktree, runtimeRoot, session, assignment.resources.maxSubagents, assignment.id)
+  const observation = await ownedWork(runtime, session, record.usage.childSessionIds)
+  const lifecycle = assessLifecycle({ root: session, observation,
+    run: { exitCode: record.execution.exitCode, signal: record.execution.signal, stopReason: record.execution.nativeStopReason },
+    admittedAt: record.execution.nativeStartedAt })
+  const savedRoot = record.execution.lifecycle.sessions?.find((item) => item.id === session.id)
+  if (lifecycle.status !== "quiescent" || !savedRoot || session.time.busy !== savedRoot.time.busy || session.time.idle !== savedRoot.time.idle) {
+    runtime.lock.requireRecovery()
+    fail("RECOVERY: current owned lifecycle differs from the safe checkpoint; stop before prompt")
+  }
+  const children = retainChildIdentities(record.usage, observation.children)
   // Native session totals cover finished observations only; they cannot repair
   // an interrupted, unobservable ledger or establish exact child step counts.
   checkCumulativeBudget(assignment, record, children)
@@ -1571,60 +1687,32 @@ async function resumeAssignment(args) {
   record.usage.children = children.count
   record.usage.childTokens = children.tokens
   record.usage.childCostUsd = children.costUsd
+  record.usage.observedChildTokensLowerBound = Math.max(record.usage.observedChildTokensLowerBound, children.observedTokensLowerBound ?? 0)
+  record.usage.observedChildCostUsdLowerBound = Math.max(record.usage.observedChildCostUsdLowerBound, children.observedCostUsdLowerBound ?? 0)
   record.usage.childrenUsageStatus = children.status
   if (children.count === 0) record.usage.childNativeSteps = 0
-  record.usage.tokens = parent.tokens !== null && children.tokens !== null ? Math.max(record.usage.tokens, parent.tokens + children.tokens) : null
-  record.usage.costUsd = parent.costUsd !== null && children.costUsd !== null ? Math.max(record.usage.costUsd, parent.costUsd + children.costUsd) : null
-  record.usage.elapsedSeconds = Math.max(
-    record.usage.elapsedSeconds ?? 0,
-    Math.max(0, Math.round((Date.now() - Date.parse(record.assignmentStartedAt)) / 1000)),
-  )
+  record.usage.tokens = combineNativeEstimate(record.usage.tokens, parent.tokens, record.usage.observedTokensLowerBound, children.tokens)
+  record.usage.estimatedCostUsd = combineNativeEstimate(record.usage.estimatedCostUsd, parent.costUsd, record.usage.observedCostUsdLowerBound, children.costUsd)
   checkCumulativeBudget(assignment, record, children)
-  return runAssignment(runtime, { identity, nativeProfile, gitState, resumeRecord: record, sessionID: args.sessionId })
+  return runAssignment(runtime, { identity, nativeProfile, gitState, resumeRecord: record, sessionID: args.sessionId, previousRoot: session })
 }
 
 async function cancelAssignment(args) {
+  const target = await selectLockTarget(args)
+  const status = await requestWorktreeCancellation(target)
+  return { version: 1, operation: "cancel", status, assignmentId: target.assignmentId }
+}
+
+async function selectLockTarget(args) {
   if (args.lane !== "reliability" || !args.worktree || !args.assignment)
-    fail("cancel requires --lane reliability, --worktree, and --assignment")
-  const home = await realpath(process.env.HOME ?? "")
+    fail("operation requires --lane reliability, --worktree, and --assignment")
+  if (!process.env.HOME || !path.isAbsolute(process.env.HOME)) fail("HOME must be an absolute path")
+  const hostHome = await realpath(process.env.HOME)
   const worktree = await realpath(path.resolve(args.worktree)).catch(() => undefined)
-  if (worktree !== path.join(home, "code", "cardputer-lab-reliability"))
-    fail("selected worktree is not the reliability lane worktree")
+  if (worktree !== path.join(hostHome, "code", "cardputer-lab-reliability"))
+    fail("selected worktree must be the reliability lane worktree under HOME")
   const { assignment } = await readAssignment(args.assignment, worktree)
-  const stateRoot = path.join(home, ".local", "share", "opencode-autonomous", "reliability", "state", "opencode")
-  const lockPath = path.join(stateRoot, "locks", `${assignment.id}.json`)
-  if (!(await exists(lockPath)))
-    return { version: 1, operation: "cancel", status: "no-active-launcher-run", assignmentId: assignment.id }
-  await regularFileWithoutSymlink(lockPath, "assignment lock")
-  let lock
-  try {
-    lock = JSON.parse(await readFile(lockPath, "utf8"))
-  } catch {
-    fail("assignment lock is ambiguous; owner recovery is required")
-  }
-  if (lock.assignmentId !== assignment.id || !/^[a-f0-9]{32}$/.test(lock.runToken ?? "") || !Number.isInteger(lock.pid))
-    fail("assignment lock is ambiguous; owner recovery is required")
-  try {
-    process.kill(lock.pid, 0)
-  } catch {
-    fail("assignment lock appears stale; owner recovery is required, never force-unlock")
-  }
-  const cancellationDirectory = path.join(stateRoot, "cancellations")
-  await ensureDirectory(cancellationDirectory, "cancellation directory", { privateMode: true })
-  const cancellationPath = path.join(cancellationDirectory, `${lock.runToken}.json`)
-  try {
-    await writeJsonExclusive(cancellationPath, {
-      version: 1,
-      assignmentId: assignment.id,
-      runToken: lock.runToken,
-      requestedAt: new Date().toISOString(),
-    })
-  } catch (error) {
-    if (error.code === "EEXIST")
-      return { version: 1, operation: "cancel", status: "cancellation-already-requested", assignmentId: assignment.id }
-    throw error
-  }
-  return { version: 1, operation: "cancel", status: "cancellation-requested", assignmentId: assignment.id }
+  return { hostHome, worktree, runtimeRoot: path.join(hostHome, ".local", "share", "opencode-autonomous", "reliability"), assignmentId: assignment.id, operation: args.operation }
 }
 
 function parseArgs(argv) {
@@ -1634,8 +1722,10 @@ function parseArgs(argv) {
   const args = { operation }
   for (let index = 0; index < rest.length; index += 1) {
     const option = rest[index]
-    if (!["--lane", "--worktree", "--assignment", "--session-id"].includes(option))
+    if (!["--lane", "--worktree", "--assignment", "--session-id", "--reviewed-agreement-from", "--reviewed-agreement-to"].includes(option))
       fail(`unknown option: ${option}`)
+    if (option.startsWith("--reviewed-agreement-") && operation !== "refresh")
+      fail("reviewed agreement transition options are refresh-only")
     const value = rest[index + 1]
     if (!value || value.startsWith("--")) fail(`${option} requires a value`)
     const key = option === "--session-id" ? "sessionId" : option.slice(2)
@@ -1651,9 +1741,13 @@ async function main() {
   const handlers = { prepare, refresh, new: newAssignment, resume: resumeAssignment, cancel: cancelAssignment }
   const handler = handlers[args.operation]
   if (!handler) fail(`${args.operation} is not implemented yet`)
-  const result = await handler(args)
+  let result
+  if (["prepare", "refresh", "new", "resume"].includes(args.operation)) {
+    const lock = await acquireWorktreeLock(await selectLockTarget(args))
+    try { result = await handler({ ...args, lock }) } finally { await lock.finish() }
+  } else result = await handler(args)
   process.stdout.write(`${JSON.stringify(result)}\n`)
-  if (["blocked", "failed", "interrupted", "error"].includes(result.status)) process.exitCode = 1
+  if (["blocked", "failed", "interrupted", "error", "cancelled-before-start", "failed-before-start"].includes(result.status)) process.exitCode = 1
 }
 
 main().catch((error) => {

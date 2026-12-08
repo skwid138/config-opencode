@@ -181,6 +181,7 @@ test("native Permission.ask enforces hard policies across a permissive overlay a
       XDG_CACHE_HOME: path.join(runtime, "cache"),
       OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "1",
       OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
+      OPENCODE_DISABLE_MODELS_FETCH: "1",
       OPENCODE_SERVER_PASSWORD: localServerPassword,
       AUTONOMOUS_WORKTREE: worktree,
       AUTONOMOUS_REFERENCE_ROOT: referenceRoot,
@@ -274,6 +275,11 @@ test("native Permission.ask enforces hard policies across a permissive overlay a
     assert.equal((await evaluate("read", path.join(worktree, ".env"))).effect, "deny")
     assert.equal((await evaluate("read", path.join(worktree, ".env.local"))).effect, "deny")
     for (const agent of ["autonomous", "general", "explore"]) {
+      assert.equal((await evaluate("glob", "**/*", undefined, agent)).effect, "deny")
+      for (const root of ["private", path.join(worktree, "private"), path.join(referenceRoot, "private")]) {
+        for (const action of ["read", "edit"]) for (const resource of [root, `${root}/sentinel.txt`])
+          assert.equal((await evaluate(action, resource, undefined, agent)).effect, "deny")
+      }
       assert.equal((await evaluate("grep", "SYNTHETIC_SENTINEL", undefined, agent)).effect, "deny")
       assert.equal((await evaluate("grep", "SYNTHETIC_LOCAL_SENTINEL", undefined, agent)).effect, "deny")
       assert.equal((await evaluate("read", ".claude/private.txt", undefined, agent)).effect, "deny")

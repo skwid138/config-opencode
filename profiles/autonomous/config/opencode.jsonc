@@ -17,7 +17,7 @@
         { "action": "read", "resource": "*", "effect": "allow" },
         { "action": "read", "resource": "*.env", "effect": "deny" },
         { "action": "read", "resource": "*.env.*", "effect": "deny" },
-        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "deny" },
         { "action": "edit", "resource": "*", "effect": "allow" },
         { "action": "external_directory", "resource": "*", "effect": "deny" },
         {
@@ -59,7 +59,6 @@
     { "action": "plugin.use", "resource": "*", "effect": "deny" },
     { "action": "tool.use", "resource": "*", "effect": "deny" },
     { "action": "tool.use", "resource": "read:*", "effect": "allow" },
-    { "action": "tool.use", "resource": "glob:*", "effect": "allow" },
     { "action": "tool.use", "resource": "edit:*", "effect": "allow" },
     { "action": "tool.use", "resource": "shell:*", "effect": "allow" },
     { "action": "tool.use", "resource": "shell:command *", "effect": "deny" },
@@ -218,7 +217,22 @@
       "resource": "edit:{env:AUTONOMOUS_REPORT_DIR}/*",
       "effect": "allow"
     },
-    { "action": "tool.use", "resource": "shell:{env:AUTONOMOUS_PUSH_COMMAND}", "effect": "allow" }
+    { "action": "tool.use", "resource": "shell:{env:AUTONOMOUS_PUSH_COMMAND}", "effect": "allow" },
+    { "action": "tool.use", "resource": "glob:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:private", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:private", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:{env:AUTONOMOUS_WORKTREE}/private", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:{env:AUTONOMOUS_WORKTREE}/private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:{env:AUTONOMOUS_WORKTREE}/private", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:{env:AUTONOMOUS_WORKTREE}/private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "external_directory:{env:AUTONOMOUS_WORKTREE}/private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:{env:AUTONOMOUS_REFERENCE_ROOT}/private", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:{env:AUTONOMOUS_REFERENCE_ROOT}/private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:{env:AUTONOMOUS_REFERENCE_ROOT}/private", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:{env:AUTONOMOUS_REFERENCE_ROOT}/private/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "external_directory:{env:AUTONOMOUS_REFERENCE_ROOT}/private/*", "effect": "deny" }
   ],
   "experimental": { "subagent_depth": 1 }
 }
