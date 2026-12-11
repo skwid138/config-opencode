@@ -1,5 +1,5 @@
 ---
-model: github-copilot/gpt-6-luna#medium
+model: github-copilot/gpt-6-luna#xhigh
 description: Codebase exploration specialist for fast file and call-path discovery
 mode: subagent
 permissions:

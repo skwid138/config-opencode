@@ -1,5 +1,5 @@
 ---
-model: github-copilot/gpt-6-luna#high
+model: github-copilot/gpt-6-luna#max
 description: Autonomous deep implementation worker for end-to-end execution
 mode: subagent
 permissions:

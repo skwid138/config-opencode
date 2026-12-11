@@ -1,5 +1,5 @@
 ---
-model: github-copilot/gpt-6-luna#high
+model: github-copilot/gpt-6-luna#max
 description: External docs and OSS research specialist
 mode: subagent
 permissions:

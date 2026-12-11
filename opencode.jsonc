@@ -19,7 +19,8 @@
             "description": "Hidden by local config"
         },
         "compaction": {
-            "model": "github-copilot/gpt-6-luna"
+            "model": "github-copilot/gpt-6-luna",
+            "variant": "max"
         },
         "title": {
             "model": "github-copilot/gpt-6-luna",
@@ -400,7 +401,7 @@
                     "~/code/wpromote/scripts/agent"
                 ]
             }
-        ]//,
+        ] //,
         //"./plugins/src/vision-tool.ts",
         // [
         //     "@skwid138/opencode-council@0.10.0",
@@ -472,8 +473,13 @@
                     "modelID": "qwen3.6-35b-a3b-splash",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text", "image"],
-                        "output": ["text"]
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ]
                     },
                     "limit": {
                         "context": 131072,
@@ -506,9 +512,15 @@
                     "modelID": "qwen/qwen3-coder-next",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": false }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": false
+                        }
                     },
                     "limit": {
                         "context": 131072,
@@ -537,8 +549,12 @@
                     "name": "GPT-OSS 120B (LM Studio)",
                     "modelID": "gpt-oss-120b",
                     "capabilities": {
-                        "input": ["text"],
-                        "output": ["text"]
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
                     },
                     "limit": {
                         "context": 131072,
@@ -567,11 +583,20 @@
                     "modelID": "qwen3-coder-4090",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": false }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": false
+                        }
                     },
-                    "limit": { "context": 81920, "output": 8192 },
+                    "limit": {
+                        "context": 81920,
+                        "output": 8192
+                    },
                     "body": {
                         "temperature": 0.7,
                         "top_p": 0.8,
@@ -584,11 +609,21 @@
                     "modelID": "qwen/qwen3.8-27b",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text", "image"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 81920, "output": 16384 },
+                    "limit": {
+                        "context": 81920,
+                        "output": 16384
+                    },
                     "body": {
                         "temperature": 1,
                         "top_p": 0.95,
@@ -602,11 +637,21 @@
                     "modelID": "swift-1.5-qwen3.8-27b",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text", "image"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 81920, "output": 16384 },
+                    "limit": {
+                        "context": 81920,
+                        "output": 16384
+                    },
                     "body": {
                         "temperature": 1,
                         "top_p": 0.95,
@@ -619,8 +664,12 @@
                     "name": "Devstral Small 2 24B Q4_K_M (4090)",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"]
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
                     },
                     "limit": {
                         "context": 65536,
@@ -631,11 +680,20 @@
                     "name": "GPT-OSS 20B Unsloth F16 GGUF (4090)",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 65536, "output": 8192 },
+                    "limit": {
+                        "context": 65536,
+                        "output": 8192
+                    },
                     "body": {
                         "temperature": 1,
                         "top_p": 1,
@@ -649,31 +707,58 @@
                     "name": "GLM 4.7 Flash Q4_K_M (4090)",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 65536, "output": 8192 }
+                    "limit": {
+                        "context": 65536,
+                        "output": 8192
+                    }
                 },
                 "google/gemma-4-26b-a4b-qat": {
                     "name": "Gemma 4 26B A4B QAT Q4_0 (4090)",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 65536, "output": 8192 }
+                    "limit": {
+                        "context": 65536,
+                        "output": 8192
+                    }
                 },
                 "laguna-xs-2.1-apex": {
                     "name": "Laguna XS 2.1 APEX I Compact (4090)",
                     "capabilities": {
                         "tools": true,
-                        "input": ["text"],
-                        "output": ["text"],
-                        "reasoning": { "supported": true }
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
                     },
-                    "limit": { "context": 65536, "output": 8192 }
+                    "limit": {
+                        "context": 65536,
+                        "output": 8192
+                    }
                 }
             }
         }

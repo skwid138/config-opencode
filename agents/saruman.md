@@ -1,5 +1,5 @@
 ---
-model: github-copilot/gpt-6-luna#high
+model: github-copilot/gpt-6-luna#max
 description: Adversarial reviewer; finds what is wrong with plans and implementations before they cost real time
 mode: subagent
 permissions:

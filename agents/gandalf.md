@@ -1,5 +1,5 @@
 ---
-model: github-copilot/gpt-6.1-sol#high
+model: github-copilot/gpt-6.1-sol#max
 description: Primary orchestration agent for planning, delegation, and delivery
 mode: primary
 permissions:
