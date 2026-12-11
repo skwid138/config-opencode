@@ -1,0 +1,13 @@
+{
+  "providers": {
+    "checking": {
+      "waitForQuotaReset": false
+    }
+  },
+  "words": {
+    "percent": "used"
+  },
+  "sidebar": {
+    "sessionTokens": false
+  }
+}

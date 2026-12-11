@@ -401,7 +401,8 @@
                     "~/code/wpromote/scripts/agent"
                 ]
             }
-        ] //,
+        ], //,
+        "@slkiser/opencode-quota@6.3.0"
         //"./plugins/src/vision-tool.ts",
         // [
         //     "@skwid138/opencode-council@0.10.0",
