@@ -1,5 +1,6 @@
 {
   "providers": {
+    "off": ["opencode-go"],
     "checking": {
       "waitForQuotaReset": false
     }
